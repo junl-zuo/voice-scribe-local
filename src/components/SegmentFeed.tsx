@@ -1,0 +1,370 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CornerDownLeft,
+  FileAudio,
+  FileText,
+  GitMerge,
+  Loader2,
+  Mic,
+  Pause,
+  Play,
+  RefreshCw,
+  Scissors,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload
+} from 'lucide-react';
+import type { TranscriptSegment } from '../../electron/types';
+
+interface SegmentFeedProps {
+  segments: TranscriptSegment[];
+  pendingCount: number;
+  ollamaEnabled: boolean;
+  scenarioName: string;
+  batchPolishOnStop: boolean;
+  onToggleBatchPolish: () => void;
+  onFlushBuffered: () => void;
+  isRecording: boolean;
+  isPaused: boolean;
+  recordingSeconds: number;
+  audioLevel: number;
+  isSpeaking: boolean;
+  canRecord: boolean;
+  recordDisabledReason?: string;
+  onStartRecording: () => void;
+  onTogglePause: () => void;
+  onStopRecording: () => void;
+  onForceCut: () => void;
+  onSubmitText: (rawText: string) => void;
+  onImportAudioFiles: () => void;
+  onOpenImportTextModal: () => void;
+  onRetryPolish: (segmentId: string) => void;
+  onMergeWithPrevious: (segmentId: string) => void;
+  onDeleteSegment: (segmentId: string) => void;
+}
+
+function formatTime(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(
+    d.getSeconds()
+  ).padStart(2, '0')}`;
+}
+
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export const SegmentFeed: React.FC<SegmentFeedProps> = ({
+  segments,
+  pendingCount,
+  ollamaEnabled,
+  scenarioName,
+  batchPolishOnStop,
+  onToggleBatchPolish,
+  onFlushBuffered,
+  isRecording,
+  isPaused,
+  recordingSeconds,
+  audioLevel,
+  isSpeaking,
+  canRecord,
+  recordDisabledReason,
+  onStartRecording,
+  onTogglePause,
+  onStopRecording,
+  onForceCut,
+  onSubmitText,
+  onImportAudioFiles,
+  onOpenImportTextModal,
+  onRetryPolish,
+  onMergeWithPrevious,
+  onDeleteSegment
+}) => {
+  const [draftText, setDraftText] = useState('');
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [segments.length]);
+
+  const handleSendDraft = () => {
+    const clean = draftText.trim();
+    if (!clean) return;
+    onSubmitText(clean);
+    setDraftText('');
+    if (inputRef.current) {
+      inputRef.current.style.height = 'auto';
+    }
+  };
+
+  const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    setDraftText(e.target.value);
+    const el = e.target;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      handleSendDraft();
+    }
+  };
+
+  const bars = 14;
+  const activeBars = Math.round(audioLevel * bars);
+
+  return (
+    <main className="panel panel-middle">
+      <div className="panel-header">
+        <div>
+          <h2>实时录入与校对流</h2>
+          <p className="subtitle">当前模式：{scenarioName}</p>
+        </div>
+        <div className="header-badges">
+          <button
+            className={`batch-mode-pill ${batchPolishOnStop ? 'active' : ''}`}
+            onClick={onToggleBatchPolish}
+            title={
+              batchPolishOnStop
+                ? '当前：停录后再整段统一校对（适合一口气口述长段落，彻底不拆句）。点击切回实时防断句校对'
+                : '当前：实时校对（未完句自动暂存拼接）。点击切换为「停录整段校对」'
+            }
+          >
+            {batchPolishOnStop ? '停录整段校对' : '实时防断句'}
+          </button>
+          <span className="pill-count">{segments.length} 段</span>
+          {pendingCount > 0 && (
+            <span className="pill-busy">
+              <Loader2 size={12} className="spin" /> 处理中 {pendingCount}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="segment-list">
+        {segments.length === 0 ? (
+          <div className="empty-state">
+            <div className="empty-icon-ring">
+              <Mic size={22} />
+            </div>
+            <p className="empty-title">开始口述，或直接在下方输入/粘贴文字</p>
+            <p className="empty-desc">
+              支持边说边转写、直接粘贴一段录音草稿、或导入本地音频文件。每一段都会按当前模式独立校对，并自动汇总保存到右侧完整文稿。
+            </p>
+          </div>
+        ) : (
+          segments.map((seg, idx) => (
+            <article key={seg.id} className={`segment-card status-${seg.status}`}>
+              <div className="segment-meta">
+                <span className="seg-index">#{seg.index}</span>
+                <span className="seg-time">{formatTime(seg.createdAt)}</span>
+                <span className="seg-dur">
+                  {seg.durationMs > 0 ? `${(seg.durationMs / 1000).toFixed(1)}s 语音` : '文本录入'}
+                </span>
+                {seg.transcribeMs !== undefined && (
+                  <span className="seg-perf">转写 {(seg.transcribeMs / 1000).toFixed(1)}s</span>
+                )}
+                {seg.polishMs !== undefined && (
+                  <span className="seg-perf">校对 {(seg.polishMs / 1000).toFixed(1)}s</span>
+                )}
+
+                <div className="seg-actions">
+                  {seg.status === 'transcribing' && (
+                    <span className="seg-badge busy">
+                      <Loader2 size={11} className="spin" /> 转写中
+                    </span>
+                  )}
+                  {seg.status === 'buffering' && (
+                    <button
+                      className="seg-badge buffering"
+                      onClick={onFlushBuffered}
+                      title="正在等待续句拼接，点击立即发送校对"
+                    >
+                      等续句… 立即校对
+                    </button>
+                  )}
+                  {seg.status === 'polishing' && (
+                    <span className="seg-badge ai">
+                      <Sparkles size={11} /> AI 校对中
+                    </span>
+                  )}
+                  {seg.status === 'done' && <span className="seg-badge ok">已校对</span>}
+                  {seg.status === 'raw-only' && <span className="seg-badge raw">原文</span>}
+                  {seg.status === 'error' && (
+                    <span className="seg-badge err">
+                      <AlertTriangle size={11} /> 异常
+                    </span>
+                  )}
+
+                  {idx > 0 &&
+                    seg.status !== 'transcribing' &&
+                    seg.status !== 'polishing' &&
+                    seg.status !== 'buffering' && (
+                      <button
+                        className="icon-btn-sm"
+                        onClick={() => onMergeWithPrevious(seg.id)}
+                        title="合并上一段并重新校对（修复跨段拆句）"
+                      >
+                        <GitMerge size={12} />
+                      </button>
+                    )}
+
+                  {seg.rawText &&
+                    ollamaEnabled &&
+                    seg.status !== 'transcribing' &&
+                    seg.status !== 'polishing' &&
+                    seg.status !== 'buffering' && (
+                      <button
+                        className="icon-btn-sm"
+                        onClick={() => onRetryPolish(seg.id)}
+                        title="用当前模式重新校对此段"
+                      >
+                        <RefreshCw size={12} />
+                      </button>
+                    )}
+                  <button
+                    className="icon-btn-sm danger"
+                    onClick={() => onDeleteSegment(seg.id)}
+                    title="删除该段"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+
+              {seg.status === 'transcribing' ? (
+                <div className="seg-body muted">正在通过 Whisper.cpp 离线识别这段语音...</div>
+              ) : (
+                <>
+                  <div className="seg-body">
+                    {seg.polishedText || seg.rawText || (
+                      <span className="muted">（未识别到有效语音）</span>
+                    )}
+                  </div>
+                  {seg.polishedText && seg.rawText && seg.polishedText !== seg.rawText && (
+                    <div className="seg-raw-compare">
+                      <span className="raw-tag">原句</span>
+                      <span>{seg.rawText}</span>
+                    </div>
+                  )}
+                  {seg.error && <div className="seg-error">{seg.error}</div>}
+                </>
+              )}
+            </article>
+          ))
+        )}
+        <div ref={bottomRef} />
+      </div>
+
+      {/* Bottom AI-Style Composer */}
+      <div className="composer-dock">
+        {isRecording && (
+          <div className="recording-live-bar">
+            <div className="live-indicator">
+              <span className={`live-pulse ${isPaused ? 'paused' : ''}`} />
+              <span>{isPaused ? '录音已暂停' : isSpeaking ? '正在识别人声...' : '监听中，停顿自动出字'}</span>
+              <span className="live-timer">{formatDuration(recordingSeconds)}</span>
+            </div>
+
+            <div className="live-meter" aria-label="音量波形">
+              {Array.from({ length: bars }).map((_, idx) => {
+                const lit = !isPaused && idx < activeBars;
+                const high = idx > bars * 0.72;
+                return (
+                  <span
+                    key={idx}
+                    className={`live-meter-bar ${lit ? (high ? 'hot' : 'lit') : ''}`}
+                  />
+                );
+              })}
+            </div>
+
+            <div className="live-controls">
+              <button
+                className="btn btn-xs btn-secondary"
+                onClick={onForceCut}
+                title="立即切出当前语音并转写"
+              >
+                <Scissors size={12} /> 立即出字
+              </button>
+              <button className="btn btn-xs btn-secondary" onClick={onTogglePause}>
+                {isPaused ? <Play size={12} /> : <Pause size={12} />}
+                <span>{isPaused ? '继续' : '暂停'}</span>
+              </button>
+              <button className="btn btn-xs btn-danger" onClick={onStopRecording}>
+                <Square size={11} /> 停止
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className={`composer-box ${isRecording ? 'is-recording' : ''}`}>
+          <textarea
+            ref={inputRef}
+            className="composer-textarea"
+            rows={2}
+            value={draftText}
+            onChange={handleTextareaChange}
+            onKeyDown={handleKeyDown}
+            placeholder="直接输入或粘贴一段口述文本（Ctrl+Enter 发送并按当前模式校对），或点击右侧麦克风开始边录边转..."
+          />
+
+          <div className="composer-footer">
+            <div className="composer-left-tools">
+              <button
+                className={`composer-tool-btn ${!canRecord ? 'needs-setup' : ''}`}
+                onClick={onImportAudioFiles}
+                title={canRecord ? '导入本地音频文件 (.wav/.mp3/.flac/.ogg) 转写' : recordDisabledReason}
+              >
+                <FileAudio size={14} />
+                <span>导入音频</span>
+              </button>
+              <button
+                className="composer-tool-btn"
+                onClick={onOpenImportTextModal}
+                title="批量导入长文本或 .txt/.md 文件，自定义切段字数"
+              >
+                <Upload size={14} />
+                <span>批量长文本</span>
+              </button>
+              {draftText.trim().length > 0 && (
+                <span className="composer-char-hint">
+                  <FileText size={11} /> {draftText.trim().length} 字
+                </span>
+              )}
+            </div>
+
+            <div className="composer-right-tools">
+              {!isRecording && (
+                <button
+                  className={`btn btn-voice-pill ${!canRecord ? 'needs-setup' : ''}`}
+                  onClick={onStartRecording}
+                  title={canRecord ? '开始实时边录边转' : recordDisabledReason}
+                >
+                  <Mic size={15} />
+                  <span>{canRecord ? '语音录入' : '语音录入 (需选模型)'}</span>
+                </button>
+              )}
+
+              <button
+                className="btn btn-send-pill"
+                onClick={handleSendDraft}
+                disabled={!draftText.trim()}
+                title="发送文本并校对 (Ctrl+Enter)"
+              >
+                <CornerDownLeft size={14} />
+                <span>{ollamaEnabled ? '发送校对' : '写入文稿'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+};
