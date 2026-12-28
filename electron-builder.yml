@@ -23,9 +23,6 @@ win:
     - target: nsis
       arch:
         - x64
-    - target: portable
-      arch:
-        - x64
 nsis:
   artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
   oneClick: false
@@ -33,5 +30,3 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: VoiceScribe Local
-portable:
-  artifactName: "${productName}-Portable-${version}-${arch}.${ext}"
