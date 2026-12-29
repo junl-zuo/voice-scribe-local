@@ -14,7 +14,6 @@ import type {
   AppSettings,
   BookProject,
   BookSearchMatch,
-  ChapterStatus,
   SessionDocument,
   SessionSummary
 } from '../types';
@@ -247,7 +246,8 @@ export function getDefaultSettings(): AppSettings {
     vadSilenceMs: 900,
     maxChunkMs: 8000,
     vadThreshold: 0.015,
-    modelDownloadMirror: 'hf-mirror'
+    modelDownloadMirror: 'hf-mirror',
+    voiceCommandsEnabled: true
   };
 }
 
@@ -359,34 +359,51 @@ export function listSessions(): SessionSummary[] {
   return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+function escapeHtmlDoc(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export async function exportFullTextToFile(params: {
   title: string;
   content: string;
-  format: 'txt' | 'md';
+  format: 'txt' | 'md' | 'doc';
 }): Promise<{ canceled: boolean; filePath?: string }> {
   const safeName = (params.title || '语音转写文稿').replace(/[\\/:*?"<>|]/g, '_');
   const { canceled, filePath } = await dialog.showSaveDialog({
     title: '导出完整文稿',
     defaultPath: `${safeName}.${params.format}`,
     filters:
-      params.format === 'md'
-        ? [{ name: 'Markdown 文档', extensions: ['md'] }]
-        : [{ name: '纯文本文档', extensions: ['txt'] }]
+      params.format === 'doc'
+        ? [{ name: 'Word 文档 (.doc)', extensions: ['doc'] }]
+        : params.format === 'md'
+          ? [{ name: 'Markdown 文档', extensions: ['md'] }]
+          : [{ name: '纯文本文档', extensions: ['txt'] }]
   });
 
   if (canceled || !filePath) {
     return { canceled: true };
   }
 
-  writeFileSync(filePath, params.content, 'utf8');
+  if (params.format === 'doc') {
+    const paras = (params.content || '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((p) => p.replace(/^[\s\u3000]+/, '').trim())
+      .filter(Boolean);
+    const html = [
+      `<!DOCTYPE html><html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"><title>${escapeHtmlDoc(params.title || '文稿')}</title><style>body{font-family:"Microsoft YaHei UI","SimSun",serif;font-size:12pt;line-height:1.75;color:#111;}h1{font-size:18pt;margin:12pt 0 14pt;}p{text-indent:2em;margin:0 0 6pt;}</style></head><body>`,
+      `<h1>${escapeHtmlDoc(params.title || '文稿')}</h1>`,
+      ...paras.map((p) => `<p>${escapeHtmlDoc(p)}</p>`),
+      '</body></html>'
+    ].join('\n');
+    writeFileSync(filePath, '\uFEFF' + html, 'utf8');
+  } else {
+    writeFileSync(filePath, params.content, 'utf8');
+  }
   return { canceled: false, filePath };
-}
-
-function escapeHtmlDoc(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
 }
 
 export async function exportWholeBookToFile(params: {
@@ -535,6 +552,37 @@ export function replaceTextAcrossBook(params: {
   }
 
   return { chaptersUpdated, replacements };
+}
+
+export function getBookCharacterStats(params: {
+  bookId: string;
+  names: string[];
+}): Record<string, { chapterCount: number; lastChapterTitle: string }> {
+  const { bookId, names } = params;
+  const cleanNames = names.map((n) => n.trim()).filter(Boolean);
+  const stats: Record<string, { chapterCount: number; lastChapterTitle: string }> = {};
+  if (cleanNames.length === 0) return stats;
+
+  for (const n of cleanNames) {
+    stats[n] = { chapterCount: 0, lastChapterTitle: '' };
+  }
+
+  const summaries = listSessions()
+    .filter((s) => (s.bookId || 'book_default') === bookId)
+    .sort((a, b) => (a.order ?? a.createdAt) - (b.order ?? b.createdAt));
+
+  for (const s of summaries) {
+    const doc = loadSession(s.id);
+    if (!doc || !doc.fullText) continue;
+    for (const n of cleanNames) {
+      if (doc.fullText.includes(n)) {
+        stats[n].chapterCount += 1;
+        stats[n].lastChapterTitle = doc.title || s.title;
+      }
+    }
+  }
+
+  return stats;
 }
 
 export function searchTextAcrossBook(params: {

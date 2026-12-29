@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  CornerDownLeft,
+  ArrowUp,
   FileAudio,
   FileText,
   GitMerge,
@@ -19,6 +19,7 @@ import {
 import type { TranscriptSegment } from '../../electron/types';
 
 interface SegmentFeedProps {
+  hideHeader?: boolean;
   segments: TranscriptSegment[];
   pendingCount: number;
   ollamaEnabled: boolean;
@@ -59,6 +60,7 @@ function formatDuration(sec: number): string {
 }
 
 export const SegmentFeed: React.FC<SegmentFeedProps> = ({
+  hideHeader = false,
   segments,
   pendingCount,
   ollamaEnabled,
@@ -120,32 +122,34 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
   const activeBars = Math.round(audioLevel * bars);
 
   return (
-    <main className="panel panel-middle">
-      <div className="panel-header">
-        <div>
-          <h2>实时录入与校对流</h2>
-          <p className="subtitle">当前模式：{scenarioName}</p>
+    <main className={`panel panel-middle ${hideHeader ? 'no-header' : ''}`}>
+      {!hideHeader && (
+        <div className="panel-header">
+          <div>
+            <h2>实时录入与校对流</h2>
+            <p className="subtitle">当前模式：{scenarioName}</p>
+          </div>
+          <div className="header-badges">
+            <button
+              className={`batch-mode-pill ${batchPolishOnStop ? 'active' : ''}`}
+              onClick={onToggleBatchPolish}
+              title={
+                batchPolishOnStop
+                  ? '当前：停录后再整段统一校对（适合一口气口述长段落，彻底不拆句）。点击切回实时防断句校对'
+                  : '当前：实时校对（未完句自动暂存拼接）。点击切换为「停录整段校对」'
+              }
+            >
+              {batchPolishOnStop ? '停录整段校对' : '实时防断句'}
+            </button>
+            <span className="pill-count">{segments.length} 段</span>
+            {pendingCount > 0 && (
+              <span className="pill-busy">
+                <Loader2 size={12} className="spin" /> 处理中 {pendingCount}
+              </span>
+            )}
+          </div>
         </div>
-        <div className="header-badges">
-          <button
-            className={`batch-mode-pill ${batchPolishOnStop ? 'active' : ''}`}
-            onClick={onToggleBatchPolish}
-            title={
-              batchPolishOnStop
-                ? '当前：停录后再整段统一校对（适合一口气口述长段落，彻底不拆句）。点击切回实时防断句校对'
-                : '当前：实时校对（未完句自动暂存拼接）。点击切换为「停录整段校对」'
-            }
-          >
-            {batchPolishOnStop ? '停录整段校对' : '实时防断句'}
-          </button>
-          <span className="pill-count">{segments.length} 段</span>
-          {pendingCount > 0 && (
-            <span className="pill-busy">
-              <Loader2 size={12} className="spin" /> 处理中 {pendingCount}
-            </span>
-          )}
-        </div>
-      </div>
+      )}
 
       <div className="segment-list">
         {segments.length === 0 ? (
@@ -155,7 +159,7 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
             </div>
             <p className="empty-title">开始口述，或直接在下方输入/粘贴文字</p>
             <p className="empty-desc">
-              支持边说边转写、直接粘贴一段录音草稿、或导入本地音频文件。每一段都会按当前模式独立校对，并自动汇总保存到右侧完整文稿。
+              支持边说边转写、直接粘贴一段录音草稿、或导入本地音频文件。每一段都会按当前模式独立校对，并自动汇总保存到左侧完整文稿。
             </p>
           </div>
         ) : (
@@ -312,26 +316,24 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
             value={draftText}
             onChange={handleTextareaChange}
             onKeyDown={handleKeyDown}
-            placeholder="直接输入或粘贴一段口述文本（Ctrl+Enter 发送并按当前模式校对），或点击右侧麦克风开始边录边转..."
+            placeholder="输入或粘贴口述草稿（Ctrl+Enter 校对写入）..."
           />
 
           <div className="composer-footer">
             <div className="composer-left-tools">
               <button
-                className={`composer-tool-btn ${!canRecord ? 'needs-setup' : ''}`}
+                className={`composer-icon-tool ${!canRecord ? 'needs-setup' : ''}`}
                 onClick={onImportAudioFiles}
-                title={canRecord ? '导入本地音频文件 (.wav/.mp3/.flac/.ogg) 转写' : recordDisabledReason}
+                title={canRecord ? '导入本地音频文件转写（支持大音频自动切片）' : recordDisabledReason}
               >
-                <FileAudio size={14} />
-                <span>导入音频</span>
+                <FileAudio size={15} />
               </button>
               <button
-                className="composer-tool-btn"
+                className="composer-icon-tool"
                 onClick={onOpenImportTextModal}
-                title="批量导入长文本或 .txt/.md 文件，自定义切段字数"
+                title="批量导入长文本或 .txt/.md 文件"
               >
-                <Upload size={14} />
-                <span>批量长文本</span>
+                <Upload size={15} />
               </button>
               {draftText.trim().length > 0 && (
                 <span className="composer-char-hint">
@@ -343,23 +345,22 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
             <div className="composer-right-tools">
               {!isRecording && (
                 <button
-                  className={`btn btn-voice-pill ${!canRecord ? 'needs-setup' : ''}`}
+                  className={`composer-voice-btn ${!canRecord ? 'needs-setup' : ''}`}
                   onClick={onStartRecording}
-                  title={canRecord ? '开始实时边录边转' : recordDisabledReason}
+                  title={canRecord ? '开始实时边录边转 (Alt+R)' : recordDisabledReason}
                 >
-                  <Mic size={15} />
-                  <span>{canRecord ? '语音录入' : '语音录入 (需选模型)'}</span>
+                  <Mic size={14} />
+                  <span>{canRecord ? '语音' : '需模型'}</span>
                 </button>
               )}
 
               <button
-                className="btn btn-send-pill"
+                className={`composer-send-circle ${draftText.trim() ? 'ready' : ''}`}
                 onClick={handleSendDraft}
                 disabled={!draftText.trim()}
-                title="发送文本并校对 (Ctrl+Enter)"
+                title={ollamaEnabled ? '发送 AI 校对并写入 (Ctrl+Enter)' : '直接写入文稿 (Ctrl+Enter)'}
               >
-                <CornerDownLeft size={14} />
-                <span>{ollamaEnabled ? '发送校对' : '写入文稿'}</span>
+                <ArrowUp size={15} />
               </button>
             </div>
           </div>

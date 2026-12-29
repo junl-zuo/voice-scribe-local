@@ -1,21 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowUpRight, BookOpen, Copy, Check, Loader2, Search, X } from 'lucide-react';
+import { ArrowUpRight, BookOpen, Copy, Check, Loader2, Pin, Search, X } from 'lucide-react';
 import type { BookSearchMatch, SessionDocument } from '../../electron/types';
 
 interface BookSearchModalProps {
   open: boolean;
   bookId: string;
   bookName: string;
+  initialQuery?: string;
   onClose: () => void;
   onJumpToChapter: (sessionId: string) => void;
+  onPinToRightRail?: (doc: SessionDocument) => void;
 }
 
 export const BookSearchModal: React.FC<BookSearchModalProps> = ({
   open,
   bookId,
   bookName,
+  initialQuery,
   onClose,
-  onJumpToChapter
+  onJumpToChapter,
+  onPinToRightRail
 }) => {
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -34,6 +38,26 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (open && initialQuery && initialQuery.trim()) {
+      const q = initialQuery.trim();
+      setQuery(q);
+      setSearching(true);
+      setHasSearched(true);
+      void window.voiceAPI
+        .searchBookText({ bookId, query: q })
+        .then((hits) => {
+          setResults(hits);
+          if (hits.length > 0) {
+            void loadPreview(hits[0].sessionId);
+          } else {
+            setPreviewDoc(null);
+          }
+        })
+        .finally(() => setSearching(false));
+    }
+  }, [open, initialQuery, bookId]);
 
   if (!open) return null;
 
@@ -195,6 +219,18 @@ export const BookSearchModal: React.FC<BookSearchModalProps> = ({
                       {copiedPreview ? <Check size={12} /> : <Copy size={12} />}
                       <span>{copiedPreview ? '已复制' : '复制'}</span>
                     </button>
+                    {onPinToRightRail && (
+                      <button
+                        className="btn btn-xs btn-secondary"
+                        onClick={() => {
+                          onPinToRightRail(previewDoc);
+                          onClose();
+                        }}
+                        title="把本章钉在右侧对照阅读，不打断当前写作"
+                      >
+                        <Pin size={12} /> 钉在右侧对照
+                      </button>
+                    )}
                     <button
                       className="btn btn-xs btn-primary"
                       onClick={() => {

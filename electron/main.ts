@@ -13,7 +13,9 @@ import {
   generateChapterTitlesWithAi,
   generateCreativeNamesWithAi,
   generateMeetingMinutesWithOllama,
+  generateWakeWordAliasesWithAi,
   listOllamaModels,
+  parseVoiceCommandWithAi,
   polishTextWithOllama
 } from './services/ollamaService';
 import {
@@ -22,6 +24,7 @@ import {
   exportBookBackupToFile,
   exportFullTextToFile,
   exportWholeBookToFile,
+  getBookCharacterStats,
   getExistingSessionFilePath,
   getStoragePaths,
   importBookBackupFromFile,
@@ -60,10 +63,16 @@ function createWindow() {
     height: 860,
     minWidth: 1080,
     minHeight: 680,
-    backgroundColor: '#f5f2eb',
+    backgroundColor: '#110e1f',
     icon: existsSync(iconPath) ? iconPath : undefined,
-    title: 'VoiceScribe Local — 本地实时语音转写与 AI 修正',
+    title: '灵笔 — 本地离线语音写作与 AI 校对工作室',
     autoHideMenuBar: true,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#00000000',
+      symbolColor: '#514a6e',
+      height: 40
+    },
     webPreferences: {
       preload: join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -86,6 +95,17 @@ function createWindow() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.handle('window:setTitleBarTheme', (_e, isDark: boolean) => {
+    if (mainWindow && typeof mainWindow.setTitleBarOverlay === 'function') {
+      mainWindow.setTitleBarOverlay({
+        color: '#00000000',
+        symbolColor: isDark ? '#e6e1f5' : '#4a4563',
+        height: 40
+      });
+    }
+    return true;
+  });
+
   ipcMain.handle('settings:load', () => loadSettings());
   ipcMain.handle('settings:save', (_e, settings: AppSettings) => saveSettings(settings));
 
@@ -307,6 +327,40 @@ function registerIpcHandlers() {
     }
   );
 
+  ipcMain.handle(
+    'ollama:parseVoiceCommand',
+    async (
+      _e,
+      params: {
+        provider?: AiProvider;
+        builtinModelPath?: string;
+        threads?: number;
+        baseUrl: string;
+        model: string;
+        utterance: string;
+      }
+    ) => {
+      return parseVoiceCommandWithAi(params);
+    }
+  );
+
+  ipcMain.handle(
+    'ollama:wakeWordAliases',
+    async (
+      _e,
+      params: {
+        provider?: AiProvider;
+        builtinModelPath?: string;
+        threads?: number;
+        baseUrl: string;
+        model: string;
+        wakeWord: string;
+      }
+    ) => {
+      return generateWakeWordAliasesWithAi(params);
+    }
+  );
+
   ipcMain.handle('books:list', () => listBooks());
   ipcMain.handle('books:save', (_e, book: BookProject) => saveBook(book));
   ipcMain.handle('books:delete', (_e, id: string) => deleteBook(id));
@@ -323,6 +377,10 @@ function registerIpcHandlers() {
   ipcMain.handle(
     'books:searchText',
     (_e, params: { bookId: string; query: string }) => searchTextAcrossBook(params)
+  );
+  ipcMain.handle(
+    'books:characterStats',
+    (_e, params: { bookId: string; names: string[] }) => getBookCharacterStats(params)
   );
   ipcMain.handle(
     'books:renumberChapters',
@@ -353,7 +411,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle(
     'sessions:export',
-    async (_e, params: { title: string; content: string; format: 'txt' | 'md' }) => {
+    async (_e, params: { title: string; content: string; format: 'txt' | 'md' | 'doc' }) => {
       return exportFullTextToFile(params);
     }
   );

@@ -14,11 +14,14 @@ import type {
   SessionSummary,
   StoryExtractionResult,
   TranscribeResult,
+  VoiceCommandIntent,
   WhisperEngineStatus,
   WhisperModelInfo
 } from './types';
 
 const voiceAPI = {
+  setTitleBarTheme: (isDark: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('window:setTitleBarTheme', isDark),
   loadSettings: (): Promise<AppSettings> => ipcRenderer.invoke('settings:load'),
   saveSettings: (settings: AppSettings): Promise<AppSettings> =>
     ipcRenderer.invoke('settings:save', settings),
@@ -128,6 +131,22 @@ const voiceAPI = {
     category: 'male' | 'female' | 'faction' | 'place' | 'item' | 'book';
     styleHint: string;
   }): Promise<string[]> => ipcRenderer.invoke('ollama:creativeNames', params),
+  parseVoiceCommandWithAi: (params: {
+    provider?: AiProvider;
+    builtinModelPath?: string;
+    threads?: number;
+    baseUrl: string;
+    model: string;
+    utterance: string;
+  }): Promise<VoiceCommandIntent | null> => ipcRenderer.invoke('ollama:parseVoiceCommand', params),
+  generateWakeWordAliases: (params: {
+    provider?: AiProvider;
+    builtinModelPath?: string;
+    threads?: number;
+    baseUrl: string;
+    model: string;
+    wakeWord: string;
+  }): Promise<string[]> => ipcRenderer.invoke('ollama:wakeWordAliases', params),
 
   listBooks: (): Promise<BookProject[]> => ipcRenderer.invoke('books:list'),
   saveBook: (book: BookProject): Promise<BookProject[]> => ipcRenderer.invoke('books:save', book),
@@ -146,6 +165,11 @@ const voiceAPI = {
     ipcRenderer.invoke('books:replaceAcross', params),
   searchBookText: (params: { bookId: string; query: string }): Promise<BookSearchMatch[]> =>
     ipcRenderer.invoke('books:searchText', params),
+  getBookCharacterStats: (params: {
+    bookId: string;
+    names: string[];
+  }): Promise<Record<string, { chapterCount: number; lastChapterTitle: string }>> =>
+    ipcRenderer.invoke('books:characterStats', params),
   renumberBookChapters: (params: {
     bookId: string;
     volumeId?: string;
@@ -177,7 +201,7 @@ const voiceAPI = {
   exportFullText: (params: {
     title: string;
     content: string;
-    format: 'txt' | 'md';
+    format: 'txt' | 'md' | 'doc';
   }): Promise<{ canceled: boolean; filePath?: string }> =>
     ipcRenderer.invoke('sessions:export', params),
 

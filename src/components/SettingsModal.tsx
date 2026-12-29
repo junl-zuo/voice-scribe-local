@@ -26,6 +26,14 @@ import type {
   WhisperModelInfo
 } from '../../electron/types';
 import { getScenarioPreset, SCENARIO_PRESETS } from '../presets';
+import {
+  DEFAULT_SHORTCUTS,
+  eventToShortcutString,
+  resolveShortcuts,
+  SHORTCUT_ITEMS,
+  type ShortcutActionId
+} from '../utils/shortcuts';
+import { getEffectiveWakeWord, getVoiceCommandGuide } from '../utils/voiceCommands';
 
 interface SettingsModalProps {
   open: boolean;
@@ -92,6 +100,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDataDirChanged
 }) => {
   const [tab, setTab] = useState<'ai' | 'whisper' | 'advanced'>(initialTab);
+  const [recordingShortcutId, setRecordingShortcutId] = useState<ShortcutActionId | null>(null);
+  const [wakeWordDraft, setWakeWordDraft] = useState(getEffectiveWakeWord(settings.wakeWord));
+  const [generatingAliases, setGeneratingAliases] = useState(false);
+  const [wakeSaveNote, setWakeSaveNote] = useState<string | null>(null);
   const [testingAi, setTestingAi] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<{
     ok: boolean;
@@ -112,11 +124,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open) {
       setTab(initialTab);
+      setWakeWordDraft(getEffectiveWakeWord(settings.wakeWord));
+      setWakeSaveNote(null);
       reloadPaths();
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, settings.wakeWord]);
+
+  useEffect(() => {
+    if (!recordingShortcutId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setRecordingShortcutId(null);
+        return;
+      }
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        onUpdateSettings({
+          ...settings,
+          shortcuts: { ...(settings.shortcuts || {}), [recordingShortcutId]: '' }
+        });
+        setRecordingShortcutId(null);
+        return;
+      }
+      const combo = eventToShortcutString(e);
+      if (combo) {
+        onUpdateSettings({
+          ...settings,
+          shortcuts: { ...(settings.shortcuts || {}), [recordingShortcutId]: combo }
+        });
+        setRecordingShortcutId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [recordingShortcutId, settings, onUpdateSettings]);
 
   if (!open) return null;
+
+  const activeShortcuts = resolveShortcuts(settings.shortcuts);
 
   const installedModels = whisperModels.filter((m) => m.installed);
   const selectedModelName =
@@ -849,11 +895,131 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
 
               <div className="paths-box">
-                <div className="card-title">快捷键说明</div>
-                <div className="field-hint">
-                  <code>Alt + R</code> 开始 / 暂停 / 继续语音录入 &nbsp;·&nbsp;{' '}
-                  <code>Alt + S</code> 立即出字（切段） &nbsp;·&nbsp; <code>Alt + E</code> 停止录音 &nbsp;·&nbsp;{' '}
-                  <code>Ctrl + Enter</code> 发送底部草稿校对
+                <div className="card-title">自定义语音唤醒词（最少 4 个字，防止正文误唤起）</div>
+                <div className="inline-row" style={{ marginTop: 6 }}>
+                  <input
+                    type="text"
+                    className="story-text-input"
+                    style={{ flex: 1 }}
+                    value={wakeWordDraft}
+                    onChange={(e) => {
+                      setWakeWordDraft(e.target.value);
+                      setWakeSaveNote(null);
+                    }}
+                    placeholder="如：魔法小灵、魔法点点、超级点点（至少 4 字）"
+                  />
+                  <button
+                    className="btn btn-xs btn-primary"
+                    disabled={wakeWordDraft.trim().length < 4 || generatingAliases}
+                    onClick={async () => {
+                      const cleanWord = wakeWordDraft.trim();
+                      if (cleanWord.length < 4) return;
+                      setGeneratingAliases(true);
+                      setWakeSaveNote(null);
+                      let aliases: string[] = [];
+                      const canAi =
+                        settings.ollamaEnabled &&
+                        (currentProvider === 'builtin'
+                          ? Boolean(settings.builtinLlmModelPath)
+                          : Boolean(settings.ollamaModel));
+                      if (canAi) {
+                        aliases = await window.voiceAPI.generateWakeWordAliases({
+                          provider: currentProvider,
+                          builtinModelPath: settings.builtinLlmModelPath,
+                          threads: settings.whisperThreads,
+                          baseUrl: settings.ollamaBaseUrl,
+                          model: settings.ollamaModel,
+                          wakeWord: cleanWord
+                        });
+                      }
+                      onUpdateSettings({
+                        ...settings,
+                        wakeWord: cleanWord,
+                        wakeWordAliases: aliases
+                      });
+                      setGeneratingAliases(false);
+                      setWakeSaveNote(
+                        aliases.length > 0
+                          ? `已生效！AI 已自动生成 ${aliases.length} 个同音容错（${aliases.join('、')}），并已开启 1 字模糊匹配。`
+                          : '已生效！已自动注入语音热词并开启 4 字允许 1 字模糊容错。'
+                      );
+                    }}
+                  >
+                    {generatingAliases ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                    <span>{generatingAliases ? 'AI 生成容错中...' : '保存并自动生成容错'}</span>
+                  </button>
+                </div>
+                {wakeWordDraft.trim().length > 0 && wakeWordDraft.trim().length < 4 && (
+                  <div className="field-hint text-warn" style={{ marginTop: 4 }}>
+                    唤醒词至少需要 4 个字，防止写小说时误唤起。
+                  </div>
+                )}
+                {wakeSaveNote ? (
+                  <div className="field-hint text-ok" style={{ marginTop: 4 }}>
+                    {wakeSaveNote}
+                  </div>
+                ) : (
+                  <div className="field-hint" style={{ marginTop: 4 }}>
+                    当前生效唤醒词：<strong>{getEffectiveWakeWord(settings.wakeWord)}</strong>
+                    {settings.wakeWordAliases && settings.wakeWordAliases.length > 0
+                      ? ` · AI 容错词：${settings.wakeWordAliases.join('、')}`
+                      : ' · 已启用 1 字容错模糊匹配与 Whisper 热词注入'}
+                  </div>
+                )}
+              </div>
+
+              <div className="paths-box">
+                <div className="card-title">
+                  「{getEffectiveWakeWord(settings.wakeWord)}」语音指令速查表（在顶部栏点击「语音控制」开启/关闭待命）
+                </div>
+                <div className="voice-cmd-grid">
+                  {getVoiceCommandGuide(settings.wakeWord).map((item) => (
+                    <div key={item.phrase} className="voice-cmd-row">
+                      <code>{item.phrase}</code>
+                      <span className="muted">{item.desc}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="paths-box">
+                <div className="settings-row-between">
+                  <div className="card-title">自定义快捷键（点击按键框后直接按下新组合键，支持 F1~F12）</div>
+                  <button
+                    className="btn btn-xs btn-ghost"
+                    onClick={() => {
+                      setRecordingShortcutId(null);
+                      onUpdateSettings({ ...settings, shortcuts: { ...DEFAULT_SHORTCUTS } });
+                    }}
+                  >
+                    恢复默认
+                  </button>
+                </div>
+                <div className="voice-cmd-grid">
+                  {SHORTCUT_ITEMS.map((item) => {
+                    const isRec = recordingShortcutId === item.id;
+                    const val = activeShortcuts[item.id];
+                    return (
+                      <div key={item.id} className="voice-cmd-row">
+                        <div>
+                          <strong>{item.label}</strong>
+                          <span className="muted" style={{ marginLeft: 8 }}>
+                            {item.desc}
+                          </span>
+                        </div>
+                        <button
+                          className={`shortcut-key-btn ${isRec ? 'recording' : ''}`}
+                          onClick={() => setRecordingShortcutId(isRec ? null : item.id)}
+                          title="点击后按下新快捷键（Esc 取消，Backspace 清空）"
+                        >
+                          {isRec ? '请按下快捷键...' : val || '未设置'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="field-hint" style={{ marginTop: 6 }}>
+                  支持 <code>Space</code> 空格键（非打字状态生效）、<code>Alt+Space</code> / <code>F1~F12</code> 等随时生效；<code>Ctrl+Enter</code> 发送草稿、<code>Ctrl+F</code> 查找为内置快捷键。
                 </div>
               </div>
             </div>

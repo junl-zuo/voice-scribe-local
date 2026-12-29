@@ -15,6 +15,7 @@ import type {
   StoryBible,
   StoryCharacter,
   TranscriptSegment,
+  VoiceCommandIntent,
   WhisperEngineStatus,
   WhisperModelInfo,
   WorldEntry,
@@ -23,13 +24,14 @@ import type {
 import { decodeAndChunkAudioBytes } from './audio/audioDecoder';
 import { StreamingRecorder } from './audio/streamingRecorder';
 import { BookSearchModal } from './components/BookSearchModal';
-import { type AppTheme } from './components/ControlPanel';
 import { FullDocumentPanel, type RightViewMode } from './components/FullDocumentPanel';
+import { HelpManualModal } from './components/HelpManualModal';
 import { ImportTextModal, splitLongTextIntoChunks } from './components/ImportTextModal';
 import { LibrarySidebar } from './components/LibrarySidebar';
 import { SegmentFeed } from './components/SegmentFeed';
 import { SettingsModal } from './components/SettingsModal';
 import { WritingCalendarModal } from './components/WritingCalendarModal';
+import { THEME_OPTIONS, type AppTheme } from './themes';
 import {
   buildOllamaGlossaryContext,
   buildWhisperHotwordPrompt,
@@ -37,6 +39,13 @@ import {
   getScenarioPreset,
   getScenarioUIConfig
 } from './presets';
+import { formatNovelText } from './utils/textFormatter';
+import { matchesShortcut, resolveShortcuts } from './utils/shortcuts';
+import {
+  extractMagicCommandBody,
+  getEffectiveWakeWord,
+  parseVoiceCommandFast
+} from './utils/voiceCommands';
 
 function createBlankSession(
   language: AppSettings['language'] = 'auto',
@@ -87,6 +96,8 @@ interface QueuedChunk {
   segmentId: string;
   wavBytes: Uint8Array;
   durationMs: number;
+  /** True when captured in Magic XiaoLing standby mode (command-only, never writes to document) */
+  commandOnly?: boolean;
 }
 
 interface QueuedPolish {
@@ -145,13 +156,18 @@ export const App: React.FC = () => {
 
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [voiceControlActive, setVoiceControlActive] = useState(false);
+  const voiceControlActiveRef = useRef(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [audioLevel, setAudioLevel] = useState(0);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
   const [importTextOpen, setImportTextOpen] = useState(false);
   const [bookSearchOpen, setBookSearchOpen] = useState(false);
+  const [bookSearchInitQuery, setBookSearchInitQuery] = useState('');
+  const [pinnedRefDoc, setPinnedRefDoc] = useState<SessionDocument | null>(null);
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [prevChapterTail, setPrevChapterTail] = useState<{
     id: string;
     title: string;
@@ -188,6 +204,8 @@ export const App: React.FC = () => {
     if (saved === 'night') return 'obsidian';
     if (saved === 'paper') return 'cloud';
     if (
+      saved === 'lingbi-light' ||
+      saved === 'lingbi-dark' ||
       saved === 'cloud' ||
       saved === 'sage' ||
       saved === 'rose' ||
@@ -197,11 +215,14 @@ export const App: React.FC = () => {
     ) {
       return saved;
     }
-    return 'cloud';
+    return 'lingbi-light';
   });
   const [toast, setToast] = useState<string | null>(null);
 
   const recorderRef = useRef<StreamingRecorder | null>(null);
+  const executeVoiceCommandRef = useRef<(cmd: VoiceCommandIntent) => Promise<void> | void>(
+    () => {}
+  );
   const isRecordingRef = useRef(false);
   const isPausedRef = useRef(false);
   const bufferedSegRef = useRef<{ sessionId: string; segmentId: string; rawText: string } | null>(
@@ -213,6 +234,11 @@ export const App: React.FC = () => {
   const polishQueueRef = useRef<QueuedPolish[]>([]);
   const polishingRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const opt = THEME_OPTIONS.find((t) => t.id === theme);
+    void window.voiceAPI.setTitleBarTheme(opt?.mode === 'dark');
+  }, [theme]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -486,13 +512,37 @@ export const App: React.FC = () => {
     );
   };
 
+  const lastAutoDeleteSnapRef = useRef<number>(0);
+
   const updateSession = useCallback(
     (updater: (prev: SessionDocument) => SessionDocument, saveImmediately = false) => {
       setSession((prev) => {
-        const next = updater(prev);
-        const delta = (next.fullText || '').length - (prev.fullText || '').length;
+        let next = updater(prev);
+        const prevLen = (prev.fullText || '').length;
+        const nextLen = (next.fullText || '').length;
+        const delta = nextLen - prevLen;
         if (delta > 0 && next.id === prev.id) {
           recordDailyWordDelta(delta);
+        }
+        // Safety net: if a single edit removes >= 200 chars, auto-save a rollback snapshot
+        if (
+          delta <= -200 &&
+          next.id === prev.id &&
+          prevLen >= 200 &&
+          Date.now() - lastAutoDeleteSnapRef.current > 10_000
+        ) {
+          lastAutoDeleteSnapRef.current = Date.now();
+          const autoSnap: ChapterSnapshot = {
+            id: `snap_del_${Date.now()}`,
+            createdAt: Date.now(),
+            label: `大段删除前自动备份 (-${Math.abs(delta)}字)`,
+            charCount: prevLen,
+            fullText: prev.fullText
+          };
+          next = {
+            ...next,
+            snapshots: [autoSnap, ...(next.snapshots || [])].slice(0, 20)
+          };
         }
         sessionRef.current = next;
         if (saveImmediately) {
@@ -1320,12 +1370,16 @@ export const App: React.FC = () => {
         }
 
         try {
-          const initialPrompt = buildWhisperHotwordPrompt(
+          const basePrompt = buildWhisperHotwordPrompt(
             getActiveBook()?.storyBible,
             sessionRef.current.chapterCharacterIds,
             sessionRef.current.chapterPlaces,
             sessionRef.current.chapterWorldEntryIds
           );
+          const activeWake = getEffectiveWakeWord(currSettings.wakeWord);
+          const initialPrompt = voiceControlActiveRef.current
+            ? [basePrompt, `语音唤醒词：${activeWake}。`].filter(Boolean).join(' ')
+            : basePrompt;
           const result = await window.voiceAPI.transcribeChunk({
             wavBytes: item.wavBytes,
             modelPath: currSettings.whisperModelPath,
@@ -1336,17 +1390,59 @@ export const App: React.FC = () => {
 
           const rawText = result.text.trim();
           if (!rawText) {
-            // Remove empty noise segments automatically
-            updateSession((prev) => {
-              const filtered = prev.segments.filter((s) => s.id !== item.segmentId);
-              return {
-                ...prev,
-                segments: filtered,
-                fullText: prev.isManuallyEdited
-                  ? prev.fullText
-                  : buildFullTextFromSegments(filtered)
-              };
-            });
+            if (!item.commandOnly) {
+              // Remove empty noise segments automatically
+              updateSession((prev) => {
+                const filtered = prev.segments.filter((s) => s.id !== item.segmentId);
+                return {
+                  ...prev,
+                  segments: filtered,
+                  fullText: prev.isManuallyEdited
+                    ? prev.fullText
+                    : buildFullTextFromSegments(filtered)
+                };
+              });
+            }
+            continue;
+          }
+
+          // Check custom wake-word voice control ONLY when voice control switch is ON
+          if (voiceControlActiveRef.current) {
+            const magicBody = extractMagicCommandBody(
+              rawText,
+              currSettings.wakeWord,
+              currSettings.wakeWordAliases
+            );
+            if (magicBody) {
+              if (!item.commandOnly) {
+                updateSession((prev) => ({
+                  ...prev,
+                  segments: prev.segments.filter((s) => s.id !== item.segmentId)
+                }));
+              }
+              let intent = parseVoiceCommandFast(magicBody);
+              if (!intent && isAiConfigured(currSettings)) {
+                showToast(`🪄 ${activeWake}正在理解指令...`);
+                intent = await window.voiceAPI.parseVoiceCommandWithAi({
+                  provider: currSettings.aiProvider || 'builtin',
+                  builtinModelPath: currSettings.builtinLlmModelPath,
+                  threads: currSettings.whisperThreads,
+                  baseUrl: currSettings.ollamaBaseUrl,
+                  model: currSettings.ollamaModel,
+                  utterance: magicBody
+                });
+              }
+              if (intent) {
+                void executeVoiceCommandRef.current(intent);
+              } else if (!item.commandOnly) {
+                showToast(`🪄 ${activeWake}未识别为系统指令：「${magicBody}」`);
+              }
+              continue;
+            }
+          }
+
+          // In standby command-only mode, silently ignore any non-command speech
+          if (item.commandOnly) {
             continue;
           }
 
@@ -1475,6 +1571,24 @@ export const App: React.FC = () => {
 
   const handleChunkCaptured = useCallback(
     (wavBytes: Uint8Array, durationMs: number) => {
+      const isDictating = isRecordingRef.current && !isPausedRef.current;
+
+      // Standby command-only mode: do not create cards or write to document
+      if (!isDictating) {
+        if (!voiceControlActiveRef.current) return;
+        const pendingStandby = queueRef.current.filter((q) => q.commandOnly).length;
+        if (pendingStandby >= 2) return;
+        queueRef.current.push({
+          sessionId: sessionRef.current.id,
+          segmentId: '__standby__',
+          wavBytes,
+          durationMs,
+          commandOnly: true
+        });
+        void processQueue();
+        return;
+      }
+
       const segId = `seg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
       updateSession((prev) => {
@@ -1498,7 +1612,8 @@ export const App: React.FC = () => {
         sessionId: sessionRef.current.id,
         segmentId: segId,
         wavBytes,
-        durationMs
+        durationMs,
+        commandOnly: false
       });
       setPendingCount(queueRef.current.length);
       void processQueue();
@@ -1506,47 +1621,91 @@ export const App: React.FC = () => {
     [processQueue, updateSession]
   );
 
-  const handleStartRecording = async () => {
-    if (!settings) return;
+  const ensureRecorderStarted = async (): Promise<boolean> => {
+    if (!settings) return false;
     if (!whisperStatus?.ready) {
       showToast('缺少 whisper-cli.exe 引擎，请检查 resources/whisper 目录');
-      return;
+      return false;
     }
     if (!settings.whisperModelPath) {
       showToast('请先在设置中下载或选择一个 Whisper 语音模型');
       setSettingsInitialTab('whisper');
       setSettingsOpen(true);
-      return;
+      return false;
     }
-
+    if (recorderRef.current) {
+      recorderRef.current.setPaused(false);
+      return true;
+    }
     try {
       const recorder = new StreamingRecorder({
         vadThreshold: settings.vadThreshold,
         vadSilenceMs: settings.vadSilenceMs,
         maxChunkMs: settings.maxChunkMs,
         onLevel: (level, speaking) => {
-          setAudioLevel(level);
-          setIsSpeaking(speaking);
+          if (isRecordingRef.current && !isPausedRef.current) {
+            setAudioLevel(level);
+            setIsSpeaking(speaking);
+          } else {
+            setAudioLevel(0);
+            setIsSpeaking(false);
+          }
         },
         onChunk: handleChunkCaptured
       });
       await recorder.start();
       recorderRef.current = recorder;
-      isRecordingRef.current = true;
-      isPausedRef.current = false;
-      setIsRecording(true);
-      setIsPaused(false);
+      return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       showToast(`无法启动麦克风: ${msg}`);
+      return false;
     }
+  };
+
+  const handleSetVoiceControl = async (enabled: boolean) => {
+    if (enabled) {
+      const ok = await ensureRecorderStarted();
+      if (!ok) return;
+      voiceControlActiveRef.current = true;
+      setVoiceControlActive(true);
+      const wake = getEffectiveWakeWord(settingsRef.current?.wakeWord);
+      showToast(`🪄 ${wake}已开启待命！可直接喊“${wake}，开始录音 / 朗读 / 换主题…”`);
+    } else {
+      voiceControlActiveRef.current = false;
+      setVoiceControlActive(false);
+      if (!isRecordingRef.current) {
+        await recorderRef.current?.stop();
+        recorderRef.current = null;
+        setAudioLevel(0);
+        setIsSpeaking(false);
+      } else if (isPausedRef.current) {
+        recorderRef.current?.setPaused(true);
+      }
+      const wake = getEffectiveWakeWord(settingsRef.current?.wakeWord);
+      showToast(`🪄 ${wake}语音控制已关闭`);
+    }
+  };
+
+  const handleStartRecording = async () => {
+    const ok = await ensureRecorderStarted();
+    if (!ok) return;
+    isRecordingRef.current = true;
+    isPausedRef.current = false;
+    setIsRecording(true);
+    setIsPaused(false);
   };
 
   const handleTogglePause = () => {
     if (!recorderRef.current) return;
     const nextPaused = !isPaused;
     isPausedRef.current = nextPaused;
-    recorderRef.current.setPaused(nextPaused);
+    // Keep mic listening in standby if Magic XiaoLing voice control is active
+    if (nextPaused && !voiceControlActiveRef.current) {
+      recorderRef.current.setPaused(true);
+    } else if (!nextPaused) {
+      recorderRef.current.setPaused(false);
+    }
     setIsPaused(nextPaused);
     if (nextPaused && queueRef.current.length === 0 && !processingRef.current) {
       flushBufferedSegment();
@@ -1556,12 +1715,15 @@ export const App: React.FC = () => {
   const handleStopRecording = async () => {
     isRecordingRef.current = false;
     isPausedRef.current = false;
-    await recorderRef.current?.stop();
-    recorderRef.current = null;
     setIsRecording(false);
     setIsPaused(false);
     setAudioLevel(0);
     setIsSpeaking(false);
+    // Keep mic alive in silent standby if Magic XiaoLing voice control is still ON
+    if (!voiceControlActiveRef.current) {
+      await recorderRef.current?.stop();
+      recorderRef.current = null;
+    }
     if (queueRef.current.length === 0 && !processingRef.current) {
       flushBufferedSegment();
     }
@@ -2641,7 +2803,26 @@ export const App: React.FC = () => {
     showToast('已切换本地存档目录并自动同步书库');
   };
 
-  const handleExport = async (format: 'txt' | 'md') => {
+  const handleExportRawTranscript = async () => {
+    const rawContent = sessionRef.current.segments
+      .map((s) => s.rawText.trim())
+      .filter(Boolean)
+      .join('\n');
+    if (!rawContent) {
+      showToast('本章暂无语音/录入原文可导出');
+      return;
+    }
+    const res = await window.voiceAPI.exportFullText({
+      title: `${sessionRef.current.title || '文稿'}-语音原文`,
+      content: rawContent,
+      format: 'txt'
+    });
+    if (!res.canceled && res.filePath) {
+      showToast(`语音原文已导出到: ${res.filePath}`);
+    }
+  };
+
+  const handleExport = async (format: 'txt' | 'md' | 'doc') => {
     let content = '';
     if (viewMode === 'minutes' && session.meetingMinutes) {
       content = session.meetingMinutes;
@@ -2729,31 +2910,388 @@ export const App: React.FC = () => {
   }, [draggingHandle]);
 
   useEffect(() => {
+    executeVoiceCommandRef.current = async (cmd: VoiceCommandIntent) => {
+      switch (cmd.type) {
+        case 'start_recording':
+          if (!isRecordingRef.current) {
+            await handleStartRecording();
+          } else if (isPausedRef.current) {
+            handleTogglePause();
+          }
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'resume_recording':
+          if (isRecordingRef.current && isPausedRef.current) {
+            handleTogglePause();
+          } else if (!isRecordingRef.current) {
+            await handleStartRecording();
+          }
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'disable_voice_control':
+          await handleSetVoiceControl(false);
+          break;
+        case 'pause_recording':
+          if (isRecordingRef.current && !isPausedRef.current) {
+            handleTogglePause();
+          }
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'stop_recording':
+          if (isRecordingRef.current) {
+            await handleStopRecording();
+          }
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'undo_last_segment': {
+          flushBufferedSegment();
+          const segs = sessionRef.current.segments;
+          const last = segs[segs.length - 1];
+          if (!last) {
+            showToast('🪄 魔法小灵：没有可撤销的上一句');
+            break;
+          }
+          const lastOut = (last.polishedText || last.rawText || '').trim();
+          updateSession((prev) => {
+            const nextSegs = prev.segments.filter((s) => s.id !== last.id);
+            let nextFull = prev.fullText;
+            if (!prev.isManuallyEdited) {
+              nextFull = buildFullTextFromSegments(nextSegs);
+            } else if (lastOut && nextFull.trimEnd().endsWith(lastOut)) {
+              const idx = nextFull.lastIndexOf(lastOut);
+              if (idx >= 0) {
+                nextFull = nextFull.slice(0, idx).trimEnd();
+              }
+            }
+            return { ...prev, segments: nextSegs, fullText: nextFull };
+          }, true);
+          showToast(`🪄 魔法小灵：已撤销上一段`);
+          break;
+        }
+        case 'merge_last_two': {
+          const segs = sessionRef.current.segments;
+          if (segs.length >= 2) {
+            void handleMergeWithPrevious(segs[segs.length - 1].id);
+            showToast(`🪄 魔法小灵：${cmd.label}`);
+          } else {
+            showToast('🪄 魔法小灵：至少需要两段才能合并');
+          }
+          break;
+        }
+        case 'insert_newline':
+          updateSession(
+            (prev) => ({
+              ...prev,
+              fullText: prev.fullText ? `${prev.fullText.trimEnd()}\n\n` : '',
+              isManuallyEdited: true
+            }),
+            true
+          );
+          showToast(`🪄 魔法小灵：已换行分段`);
+          break;
+        case 'one_click_format':
+          updateSession(
+            (prev) => ({
+              ...prev,
+              fullText: formatNovelText(prev.fullText, {
+                indent: true,
+                blankLineBetween: false,
+                cleanWhitespace: true,
+                fixQuotes: true
+              }),
+              isManuallyEdited: true
+            }),
+            true
+          );
+          showToast(`🪄 魔法小灵：已完成一键排版`);
+          break;
+        case 'new_chapter':
+          await handleNewSession();
+          showToast(`🪄 魔法小灵：已新建下一章`);
+          break;
+        case 'enter_zen':
+          setZenMode(true);
+          showToast(`🪄 魔法小灵：已进入专注模式`);
+          break;
+        case 'exit_zen':
+          setZenMode(false);
+          showToast(`🪄 魔法小灵：已退出专注模式`);
+          break;
+        case 'save_now':
+          await persistSessionNow();
+          showToast(`🪄 魔法小灵：已保存当前章节`);
+          break;
+        case 'add_foreshadow': {
+          const bible = getActiveBook()?.storyBible || createEmptyStoryBible();
+          updateActiveBookStoryBible({
+            ...bible,
+            foreshadows: [
+              {
+                id: `fs_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                createdAt: Date.now(),
+                text: cmd.content,
+                resolved: false
+              },
+              ...(bible.foreshadows || [])
+            ]
+          });
+          showToast(`🪄 已记入便签：${cmd.content}`);
+          break;
+        }
+        case 'start_tts':
+          window.dispatchEvent(
+            new CustomEvent('lingbi:tts', {
+              detail: { action: 'start', mode: cmd.mode, value: cmd.value }
+            })
+          );
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'stop_tts':
+          window.dispatchEvent(
+            new CustomEvent('lingbi:tts', { detail: { action: 'stop' } })
+          );
+          showToast(`🪄 魔法小灵：已停止朗读`);
+          break;
+        case 'set_theme':
+          selectTheme(cmd.theme);
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'set_ambient':
+          window.dispatchEvent(new CustomEvent('lingbi:ambient', { detail: cmd.kind }));
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'start_sprint':
+          window.dispatchEvent(new CustomEvent('lingbi:sprint', { detail: cmd.minutes }));
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'create_snapshot':
+          handleCreateSnapshot(cmd.note);
+          showToast(`🪄 魔法小灵：已存快照「${cmd.note}」`);
+          break;
+        case 'set_chapter_status':
+          await handleCycleChapterStatus(sessionRef.current.id, cmd.status);
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'search_book':
+          setBookSearchInitQuery(cmd.query);
+          setBookSearchOpen(true);
+          showToast(`🪄 魔法小灵：正在全书检索「${cmd.query}」`);
+          break;
+        case 'add_chapter_place':
+          updateSession((prev) => {
+            const existing = (prev.chapterPlaces || '')
+              .split(/[\n,，、;；]+/)
+              .map((t) => t.trim())
+              .filter(Boolean);
+            if (!existing.includes(cmd.place)) existing.push(cmd.place);
+            return { ...prev, chapterPlaces: existing.join('、') };
+          }, true);
+          showToast(`🪄 魔法小灵：已添加本章地名「${cmd.place}」`);
+          break;
+        case 'extract_story':
+          void handleExtractStoryNow();
+          showToast(`🪄 魔法小灵：正在整理本章角色与剧情`);
+          break;
+        case 'toggle_thinking':
+          if (settingsRef.current) {
+            handleUpdateSettings({ ...settingsRef.current, enableThinking: cmd.enabled });
+          }
+          showToast(`🪄 魔法小灵：已${cmd.enabled ? '开启' : '关闭'}深度思考`);
+          break;
+        case 'toggle_batch_polish':
+          if (settingsRef.current) {
+            handleUpdateSettings({ ...settingsRef.current, batchPolishOnStop: cmd.enabled });
+          }
+          showToast(
+            `🪄 魔法小灵：已切至${cmd.enabled ? '停录整段校对' : '实时防断句校对'}`
+          );
+          break;
+        case 'pause_tts':
+          window.dispatchEvent(new CustomEvent('lingbi:tts', { detail: { action: 'pause' } }));
+          showToast('🪄 魔法小灵：已暂停朗读');
+          break;
+        case 'resume_tts':
+          window.dispatchEvent(new CustomEvent('lingbi:tts', { detail: { action: 'resume' } }));
+          showToast('🪄 魔法小灵：继续朗读');
+          break;
+        case 'tts_rate':
+          window.dispatchEvent(
+            new CustomEvent('lingbi:tts', { detail: { action: 'rate', rateAction: cmd.action } })
+          );
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'prev_chapter':
+        case 'next_chapter':
+        case 'jump_chapter': {
+          const currBook = getActiveBook();
+          if (!currBook) break;
+          const defaultVolId = currBook.volumes[0]?.id || 'vol_default';
+          const ordered: SessionSummary[] = [];
+          for (const vol of currBook.volumes) {
+            const volItems = sessions
+              .filter((s) => {
+                if ((s.bookId || 'book_default') !== currBook.id) return false;
+                const assigned =
+                  s.volumeId && currBook.volumes.some((v) => v.id === s.volumeId)
+                    ? s.volumeId
+                    : defaultVolId;
+                return assigned === vol.id;
+              })
+              .sort((a, b) => (a.order ?? a.createdAt) - (b.order ?? b.createdAt));
+            ordered.push(...volItems);
+          }
+          const currIdx = ordered.findIndex((s) => s.id === sessionRef.current.id);
+          let target: SessionSummary | undefined;
+          if (cmd.type === 'prev_chapter' && currIdx > 0) {
+            target = ordered[currIdx - 1];
+          } else if (cmd.type === 'next_chapter' && currIdx >= 0 && currIdx < ordered.length - 1) {
+            target = ordered[currIdx + 1];
+          } else if (cmd.type === 'jump_chapter') {
+            if (cmd.chapterNo && cmd.chapterNo >= 1 && cmd.chapterNo <= ordered.length) {
+              target = ordered[cmd.chapterNo - 1];
+            }
+            if (!target && cmd.query) {
+              const q = cmd.query.toLowerCase();
+              target = ordered.find((s) => s.title.toLowerCase().includes(q));
+            }
+          }
+          if (target) {
+            await handleSelectSession(target.id);
+            showToast(`🪄 魔法小灵：已切换到《${target.title}》`);
+          } else {
+            showToast('🪄 魔法小灵：没有找到对应的目标章节');
+          }
+          break;
+        }
+        case 'rename_chapter':
+          await handleRenameChapter(sessionRef.current.id, cmd.title);
+          showToast(`🪄 魔法小灵：章节已改名为「${cmd.title}」`);
+          break;
+        case 'switch_view':
+          setViewMode(cmd.view);
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'open_tool':
+          if (cmd.tool === 'calendar') {
+            setCalendarOpen(true);
+          } else {
+            window.dispatchEvent(
+              new CustomEvent('lingbi:ui', { detail: { action: 'open_tool', tool: cmd.tool } })
+            );
+          }
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'toggle_prev_tail':
+          setViewMode('polished');
+          window.dispatchEvent(new CustomEvent('lingbi:ui', { detail: { action: 'toggle_prev_tail' } }));
+          showToast('🪄 魔法小灵：已切换上一章结尾预览');
+          break;
+        case 'toggle_sidebar':
+          setSidebarCollapsed(cmd.collapsed);
+          showToast(`🪄 魔法小灵：${cmd.collapsed ? '已收起侧栏' : '已展开侧栏'}`);
+          break;
+        case 'editor_font':
+          window.dispatchEvent(
+            new CustomEvent('lingbi:ui', { detail: { action: 'editor_font', font: cmd.font } })
+          );
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'editor_size':
+          window.dispatchEvent(
+            new CustomEvent('lingbi:ui', {
+              detail: { action: 'editor_size', sizeAction: cmd.action }
+            })
+          );
+          showToast(`🪄 魔法小灵：${cmd.label}`);
+          break;
+        case 'report_words': {
+          const chCount = (sessionRef.current.fullText || '').replace(/\s+/g, '').length;
+          const pct = Math.min(100, Math.round((todayWords / Math.max(100, dailyGoal)) * 100));
+          const msg = `本章已写 ${chCount} 字，今日累计 ${todayWords} 字，完成日更目标 ${pct}%`;
+          showToast(`🪄 ${msg}`);
+          if (!isRecordingRef.current || isPausedRef.current) {
+            window.dispatchEvent(
+              new CustomEvent('lingbi:tts', { detail: { action: 'speak_text', text: msg } })
+            );
+          }
+          break;
+        }
+        case 'backup_now': {
+          await persistSessionNow();
+          const res = await window.voiceAPI.runDailyAutoBackup();
+          showToast(`🪄 魔法小灵：已备份全部 ${res.bookCount} 本书到 ${res.backupDir}`);
+          break;
+        }
+        case 'switch_scenario':
+          if (settingsRef.current) {
+            const preset = getScenarioPreset(cmd.scenario);
+            handleUpdateSettings({
+              ...settingsRef.current,
+              scenarioId: cmd.scenario,
+              ollamaPrompt: preset.prompt
+            });
+            showToast(`🪄 魔法小灵：${cmd.label}`);
+          }
+          break;
+      }
+    };
+  });
+
+  useEffect(() => {
     isRecordingRef.current = isRecording;
   }, [isRecording]);
 
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+      // Do not hijack global shortcuts while Settings modal is open or during IME composition
+      if (settingsOpen || e.isComposing) return;
+
+      // If user presses standalone Space while actively typing in an input/textarea/editor, let them type normally
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        Boolean(target) &&
+        (target!.tagName === 'INPUT' ||
+          target!.tagName === 'TEXTAREA' ||
+          target!.isContentEditable);
+      const isBareSpace =
+        e.key === ' ' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+      if (isBareSpace && isEditingText) return;
+
+      const sc = resolveShortcuts(settingsRef.current?.shortcuts);
+
+      if (matchesShortcut(e, sc.bookSearch)) {
         e.preventDefault();
         setBookSearchOpen(true);
         return;
       }
-      if (!e.altKey || e.ctrlKey || e.metaKey) return;
-      const key = e.key.toLowerCase();
-      if (key === 'r') {
+      if (matchesShortcut(e, sc.toggleZen)) {
+        e.preventDefault();
+        setZenMode((v) => !v);
+        return;
+      }
+      if (matchesShortcut(e, sc.saveNow)) {
+        e.preventDefault();
+        void persistSessionNow();
+        showToast('已保存到本地存档');
+        return;
+      }
+      if (matchesShortcut(e, sc.toggleRecord)) {
         e.preventDefault();
         if (!isRecordingRef.current) {
           void handleStartRecording();
         } else {
-          handleTogglePause();
+          void handleStopRecording();
         }
-      } else if (key === 's' && isRecordingRef.current) {
+        return;
+      }
+      if (matchesShortcut(e, sc.togglePause) && isRecordingRef.current) {
+        e.preventDefault();
+        handleTogglePause();
+        return;
+      }
+      if (matchesShortcut(e, sc.forceCut) && isRecordingRef.current) {
         e.preventDefault();
         handleForceCut();
-      } else if (key === 'e' && isRecordingRef.current) {
-        e.preventDefault();
-        void handleStopRecording();
       }
     };
     window.addEventListener('keydown', onGlobalKeyDown);
@@ -2857,7 +3395,9 @@ export const App: React.FC = () => {
                 canRecord={canRecord}
                 aiReady={aiReady}
                 activeAiLabel={activeAiLabel}
+                dailyGoal={dailyGoal}
                 onOpenSettings={openSettingsAt}
+                onOpenHelp={() => setHelpOpen(true)}
               />
             </div>
             <div
@@ -2872,111 +3412,133 @@ export const App: React.FC = () => {
           </>
         )}
 
-        <div className="workspace-split" ref={workspaceRef}>
-          <div
-            className={`split-pane ${zenMode ? 'split-pane-right' : ''}`}
-            style={zenMode ? undefined : { flex: `0 0 ${middleRatio * 100}%` }}
-          >
-            <FullDocumentPanel
-              session={session}
-              sessions={scenarioSessions}
-              activeBookName={activeBook?.name || '默认作品'}
-              activeBookId={activeBook?.id || 'book_default'}
-              storyBible={activeStoryBible}
-              scenarioId={settings.scenarioId}
-              ollamaReady={aiReady}
-              lastSavedAt={lastSavedAt}
-              viewMode={viewMode}
-              onViewModeChange={setViewMode}
-              onTitleChange={(title) => updateSession((prev) => ({ ...prev, title }))}
-              onFullTextChange={(fullText) =>
-                updateSession((prev) => ({ ...prev, fullText, isManuallyEdited: true }))
-              }
-              cursorPosition={cursorPosition}
-              onCursorPositionChange={handleCursorPositionChange}
-              editorTextareaRef={editorTextareaRef}
-              onStoryBibleChange={(nextStoryBible: StoryBible) =>
-                updateActiveBookStoryBible(nextStoryBible)
-              }
-              onChapterScopeChange={(patch: {
-                chapterCharacterIds?: string[];
-                chapterWorldEntryIds?: string[];
-                chapterPlaces?: string;
-              }) => updateSession((prev) => ({ ...prev, ...patch }), true)}
-              onMeetingMinutesChange={(meetingMinutes: string) =>
-                updateSession((prev) => ({ ...prev, meetingMinutes }))
-              }
-              onExtractStoryNow={() => void handleExtractStoryNow()}
-              extractingStory={extractingStory}
-              onGenerateMinutes={() => void handleGenerateMinutes()}
-              generatingMinutes={generatingMinutes}
-              onPolishSelection={handlePolishSelection}
-              polishingSelection={polishingSelection}
-              onRebuildFromSegments={() =>
-                updateSession(
-                  (prev) => ({
-                    ...prev,
-                    fullText: buildFullTextFromSegments(prev.segments),
-                    isManuallyEdited: false
-                  }),
-                  true
-                )
-              }
-              sidebarCollapsed={sidebarCollapsed}
-              onExpandSidebar={() => setSidebarCollapsed(false)}
-              zenMode={zenMode}
-              onToggleZenMode={() => setZenMode((v) => !v)}
-              isRecording={isRecording}
-              isPaused={isPaused}
-              recordingSeconds={recordingSeconds}
-              audioLevel={audioLevel}
-              isSpeaking={isSpeaking}
-              pendingCount={pendingCount}
-              canRecord={canRecord}
-              recordDisabledReason={recordDisabledReason}
-              onStartRecording={() => void handleStartRecording()}
-              onTogglePause={handleTogglePause}
-              onStopRecording={() => void handleStopRecording()}
-              onForceCut={handleForceCut}
-              onGenerateChapterTitles={handleGenerateChapterTitles}
-              onGenerateCreativeNames={handleGenerateCreativeNames}
-              onNewSession={() => void handleNewSession()}
-              onSelectSession={(id) => void handleSelectSession(id)}
-              onDeleteSession={(id) => void handleDeleteSession(id)}
-              onExport={(fmt) => void handleExport(fmt)}
-              onManualSave={() => {
-                void persistSessionNow();
-                showToast('已保存到本地存档');
-              }}
-              todayWords={todayWords}
-              dailyGoal={dailyGoal}
-              onDailyGoalChange={handleDailyGoalChange}
-              onReplaceAcrossBook={handleReplaceAcrossBook}
-              onCreateSnapshot={handleCreateSnapshot}
-              onRestoreSnapshot={handleRestoreSnapshot}
-              onDeleteSnapshot={handleDeleteSnapshot}
-              onOpenBookSearch={() => setBookSearchOpen(true)}
-              onOpenCalendar={() => setCalendarOpen(true)}
-              prevChapterTail={prevChapterTail}
-              onSplitChapterAtCursor={(pos) => void handleSplitChapterAtCursor(pos)}
-              onMergeIntoPreviousChapter={() => void handleMergeIntoPreviousChapter()}
-            />
-          </div>
-
-          {!zenMode && (
-            <>
-              <div
-                className={`resize-handle ${draggingHandle === 'middle' ? 'active' : ''}`}
-                onMouseDown={() => setDraggingHandle('middle')}
-                onDoubleClick={() => {
-                  setMiddleRatio(0.7);
-                  window.localStorage.setItem('voicescribe_mid_ratio_v2', '0.7');
-                }}
-                title="拖动调整正文与右侧语音面板比例（双击恢复 70/30）"
-              />
-
-              <div className="split-pane split-pane-right">
+        <div className="workspace-split unified-studio">
+          <FullDocumentPanel
+            session={session}
+            sessions={scenarioSessions}
+            activeBookName={activeBook?.name || '默认作品'}
+            activeBookId={activeBook?.id || 'book_default'}
+            storyBible={activeStoryBible}
+            scenarioId={settings.scenarioId}
+            ollamaReady={aiReady}
+            lastSavedAt={lastSavedAt}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
+            onTitleChange={(title) => updateSession((prev) => ({ ...prev, title }))}
+            onFullTextChange={(fullText) =>
+              updateSession((prev) => ({ ...prev, fullText, isManuallyEdited: true }))
+            }
+            cursorPosition={cursorPosition}
+            onCursorPositionChange={handleCursorPositionChange}
+            onStoryBibleChange={(nextStoryBible: StoryBible) =>
+              updateActiveBookStoryBible(nextStoryBible)
+            }
+            onChapterScopeChange={(patch: {
+              chapterCharacterIds?: string[];
+              chapterWorldEntryIds?: string[];
+              chapterPlaces?: string;
+            }) => updateSession((prev) => ({ ...prev, ...patch }), true)}
+            onMeetingMinutesChange={(meetingMinutes: string) =>
+              updateSession((prev) => ({ ...prev, meetingMinutes }))
+            }
+            onExtractStoryNow={() => void handleExtractStoryNow()}
+            extractingStory={extractingStory}
+            onGenerateMinutes={() => void handleGenerateMinutes()}
+            generatingMinutes={generatingMinutes}
+            onPolishSelection={handlePolishSelection}
+            polishingSelection={polishingSelection}
+            onRebuildFromSegments={() =>
+              updateSession(
+                (prev) => ({
+                  ...prev,
+                  fullText: buildFullTextFromSegments(prev.segments),
+                  isManuallyEdited: false
+                }),
+                true
+              )
+            }
+            sidebarCollapsed={sidebarCollapsed}
+            onExpandSidebar={() => setSidebarCollapsed(false)}
+            zenMode={zenMode}
+            onToggleZenMode={() => setZenMode((v) => !v)}
+            isRecording={isRecording}
+            isPaused={isPaused}
+            recordingSeconds={recordingSeconds}
+            audioLevel={audioLevel}
+            isSpeaking={isSpeaking}
+            pendingCount={pendingCount}
+            canRecord={canRecord}
+            onStartRecording={() => void handleStartRecording()}
+            onTogglePause={handleTogglePause}
+            onStopRecording={() => void handleStopRecording()}
+            onForceCut={handleForceCut}
+            onGenerateChapterTitles={handleGenerateChapterTitles}
+            onGenerateCreativeNames={handleGenerateCreativeNames}
+            onNewSession={() => void handleNewSession()}
+            onSelectSession={(id) => void handleSelectSession(id)}
+            onDeleteSession={(id) => void handleDeleteSession(id)}
+            onExport={(fmt) => void handleExport(fmt)}
+            onExportRawTranscript={() => void handleExportRawTranscript()}
+            onManualSave={() => {
+              void persistSessionNow();
+              showToast('已保存到本地存档');
+            }}
+            todayWords={todayWords}
+            dailyGoal={dailyGoal}
+            onDailyGoalChange={handleDailyGoalChange}
+            onReplaceAcrossBook={handleReplaceAcrossBook}
+            onCreateSnapshot={handleCreateSnapshot}
+            onRestoreSnapshot={handleRestoreSnapshot}
+            onDeleteSnapshot={handleDeleteSnapshot}
+            onOpenBookSearch={() => setBookSearchOpen(true)}
+            onOpenCalendar={() => setCalendarOpen(true)}
+            onOpenHelp={() => setHelpOpen(true)}
+            prevChapterTail={prevChapterTail}
+            onSplitChapterAtCursor={(pos) => void handleSplitChapterAtCursor(pos)}
+            onMergeIntoPreviousChapter={() => void handleMergeIntoPreviousChapter()}
+            batchPolishOnStop={Boolean(settings.batchPolishOnStop)}
+            onToggleBatchPolish={() =>
+              handleUpdateSettings({
+                ...settings,
+                batchPolishOnStop: !settings.batchPolishOnStop
+              })
+            }
+            voiceControlActive={voiceControlActive}
+            wakeWord={getEffectiveWakeWord(settings.wakeWord)}
+            onToggleVoiceControl={() => void handleSetVoiceControl(!voiceControlActive)}
+            middleRatio={middleRatio}
+            draggingMiddle={draggingHandle === 'middle'}
+            onStartDragMiddle={() => setDraggingHandle('middle')}
+            onResetMiddleRatio={() => {
+              setMiddleRatio(0.7);
+              window.localStorage.setItem('voicescribe_mid_ratio_v2', '0.7');
+            }}
+            workspaceRef={workspaceRef}
+            rightRail={
+              pinnedRefDoc ? (
+                <div className="ref-rail-panel">
+                  <div className="ref-rail-header">
+                    <div className="ref-rail-title">
+                      <strong>对照前文：{pinnedRefDoc.title}</strong>
+                      <span className="muted">
+                        {(pinnedRefDoc.fullText || '').length.toLocaleString()} 字
+                      </span>
+                    </div>
+                    <button
+                      className="btn btn-xs btn-secondary"
+                      onClick={() => setPinnedRefDoc(null)}
+                      title="关闭对照并返回右侧语音流"
+                    >
+                      切回语音流
+                    </button>
+                  </div>
+                  <div className="ref-rail-body">
+                    {pinnedRefDoc.fullText || '（该章暂无正文内容）'}
+                  </div>
+                </div>
+              ) : (
                 <SegmentFeed
+                  hideHeader
                   segments={session.segments}
                   pendingCount={pendingCount}
                   ollamaEnabled={aiReady}
@@ -3007,9 +3569,9 @@ export const App: React.FC = () => {
                   onMergeWithPrevious={(id) => void handleMergeWithPrevious(id)}
                   onDeleteSegment={handleDeleteSegment}
                 />
-              </div>
-            </>
-          )}
+              )
+            }
+          />
         </div>
       </div>
 
@@ -3051,8 +3613,16 @@ export const App: React.FC = () => {
         open={bookSearchOpen}
         bookId={activeBook?.id || 'book_default'}
         bookName={activeBook?.name || '默认作品'}
-        onClose={() => setBookSearchOpen(false)}
+        initialQuery={bookSearchInitQuery}
+        onClose={() => {
+          setBookSearchOpen(false);
+          setBookSearchInitQuery('');
+        }}
         onJumpToChapter={(id) => void handleSelectSession(id)}
+        onPinToRightRail={(doc) => {
+          setPinnedRefDoc(doc);
+          showToast(`已将《${doc.title}》钉在右侧对照阅读`);
+        }}
       />
 
       <WritingCalendarModal
@@ -3062,6 +3632,13 @@ export const App: React.FC = () => {
         dailyGoal={dailyGoal}
         onDailyGoalChange={handleDailyGoalChange}
         onClose={() => setCalendarOpen(false)}
+      />
+
+      <HelpManualModal
+        open={helpOpen}
+        shortcuts={settings.shortcuts}
+        wakeWord={settings.wakeWord}
+        onClose={() => setHelpOpen(false)}
       />
 
       {toast && <div className="toast">{toast}</div>}

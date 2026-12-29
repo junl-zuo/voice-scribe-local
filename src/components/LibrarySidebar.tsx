@@ -16,6 +16,7 @@ import {
   FileText,
   FolderPlus,
   GraduationCap,
+  HelpCircle,
   ListOrdered,
   Mic,
   NotebookPen,
@@ -32,7 +33,8 @@ import {
 } from 'lucide-react';
 import type { BookProject, ChapterStatus, ScenarioId, SessionSummary } from '../../electron/types';
 import { getScenarioUIConfig } from '../presets';
-import { THEME_OPTIONS, type AppTheme } from './ControlPanel';
+import lingbiIcon from '../assets/lingbi-icon.png';
+import { THEME_OPTIONS, type AppTheme } from '../themes';
 
 function formatWordCount(count: number): string {
   if (count >= 10000) return `${(count / 10000).toFixed(1)}万`;
@@ -76,7 +78,9 @@ interface LibrarySidebarProps {
   canRecord: boolean;
   aiReady: boolean;
   activeAiLabel: string;
+  dailyGoal?: number;
   onOpenSettings: (tab: 'ai' | 'whisper' | 'advanced') => void;
+  onOpenHelp: () => void;
 }
 
 const SCENARIO_NAV: Array<{
@@ -123,7 +127,9 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
   canRecord,
   aiReady,
   activeAiLabel,
-  onOpenSettings
+  dailyGoal = 3000,
+  onOpenSettings,
+  onOpenHelp
 }) => {
   const [bookInputMode, setBookInputMode] = useState<'none' | 'create' | 'rename'>('none');
   const [bookNameDraft, setBookNameDraft] = useState('');
@@ -132,7 +138,15 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
   const [newVolumeDraft, setNewVolumeDraft] = useState('');
   const [editingVolumeId, setEditingVolumeId] = useState<string | null>(null);
   const [volumeNameDraft, setVolumeNameDraft] = useState('');
-  const [collapsedVolumes, setCollapsedVolumes] = useState<Record<string, boolean>>({});
+  const [collapsedVolumes, setCollapsedVolumes] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = window.localStorage.getItem('voicescribe_collapsed_vols_v1');
+      if (raw) return JSON.parse(raw) as Record<string, boolean>;
+    } catch {
+      // ignore
+    }
+    return {};
+  });
 
   const [editingChapterId, setEditingChapterId] = useState<string | null>(null);
   const [chapterTitleDraft, setChapterTitleDraft] = useState('');
@@ -147,6 +161,9 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
   const volumes = activeBook?.volumes || [];
   const defaultVolumeId = volumes[0]?.id || 'vol_default';
   const totalBookChars = bookChapters.reduce((sum, ch) => sum + (ch.charCount || 0), 0);
+  const finalChapters = bookChapters.filter((ch) => ch.chapterStatus === 'final');
+  const finalChars = finalChapters.reduce((sum, ch) => sum + (ch.charCount || 0), 0);
+  const stockDays = dailyGoal > 0 ? Math.floor(finalChars / dailyGoal) : 0;
 
   const handleConfirmBookInput = () => {
     const clean = bookNameDraft.trim();
@@ -190,7 +207,15 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
   };
 
   const toggleVolume = (volId: string) => {
-    setCollapsedVolumes((prev) => ({ ...prev, [volId]: !prev[volId] }));
+    setCollapsedVolumes((prev) => {
+      const next = { ...prev, [volId]: !prev[volId] };
+      try {
+        window.localStorage.setItem('voicescribe_collapsed_vols_v1', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
   };
 
   const allCollapsed = volumes.length > 0 && volumes.every((v) => collapsedVolumes[v.id]);
@@ -200,6 +225,11 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
       nextState[v.id] = !allCollapsed;
     }
     setCollapsedVolumes(nextState);
+    try {
+      window.localStorage.setItem('voicescribe_collapsed_vols_v1', JSON.stringify(nextState));
+    } catch {
+      // ignore
+    }
   };
 
   return (
@@ -207,8 +237,8 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
       {/* Top Brand Row */}
       <div className="nav-brand-row">
         <div className="nav-brand">
-          <span className="nav-brand-dot" />
-          <span className="nav-brand-title">VoiceScribe</span>
+          <img src={lingbiIcon} alt="灵笔" className="nav-brand-logo" />
+          <span className="nav-brand-title">灵笔</span>
         </div>
         <button
           className="nav-icon-btn"
@@ -348,6 +378,15 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
             <FolderPlus size={11} /> {ui.newVolumeLabel}
           </button>
         </div>
+
+        {scenarioId === 'novel' && finalChapters.length > 0 && (
+          <div className="stock-days-badge" title="按当前日更目标估算定稿存稿可支撑天数">
+            <span>
+              定稿存稿 {finalChapters.length} 章 · {formatWordCount(finalChars)}字
+            </span>
+            <strong>约够 {stockDays} 天日更</strong>
+          </div>
+        )}
 
         {/* Long-form Chapter Filter & Quick Tools */}
         <div className="nav-tree-toolbar">
@@ -695,6 +734,13 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
                 </div>
               )}
             </div>
+            <button
+              className="nav-icon-btn"
+              onClick={onOpenHelp}
+              title="灵笔使用说明书与语音口令"
+            >
+              <HelpCircle size={15} />
+            </button>
             <button
               className="nav-icon-btn"
               onClick={() => onOpenSettings('ai')}

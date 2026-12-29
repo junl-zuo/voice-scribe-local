@@ -56,41 +56,6 @@ function encodeWav16kMono(samples: Float32Array): Uint8Array {
   return new Uint8Array(buffer);
 }
 
-/**
- * Decodes m4a / mp4 / aac / webm / etc. using Electron's built-in Chromium AudioContext
- * with zero external FFmpeg dependency, returning 16kHz mono PCM WAV bytes for whisper.cpp.
- */
-export async function decodeAudioBytesToWav16k(fileBytes: Uint8Array): Promise<Uint8Array> {
-  const ctx = new AudioContext();
-  try {
-    const arrayBuffer = fileBytes.buffer.slice(
-      fileBytes.byteOffset,
-      fileBytes.byteOffset + fileBytes.byteLength
-    ) as ArrayBuffer;
-    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-
-    const numChannels = audioBuffer.numberOfChannels;
-    const length = audioBuffer.length;
-    const mono = new Float32Array(length);
-
-    if (numChannels === 1) {
-      mono.set(audioBuffer.getChannelData(0));
-    } else {
-      for (let ch = 0; ch < numChannels; ch++) {
-        const data = audioBuffer.getChannelData(ch);
-        for (let i = 0; i < length; i++) {
-          mono[i] += data[i] / numChannels;
-        }
-      }
-    }
-
-    const resampled = downsampleTo16k(mono, audioBuffer.sampleRate);
-    return encodeWav16kMono(resampled);
-  } finally {
-    await ctx.close().catch(() => {});
-  }
-}
-
 export interface DecodedAudioChunk {
   wavBytes: Uint8Array;
   durationMs: number;

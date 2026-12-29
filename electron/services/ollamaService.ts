@@ -1,4 +1,10 @@
-import type { AiProvider, OllamaModelInfo, PolishResult, StoryExtractionResult } from '../types';
+import type {
+  AiProvider,
+  OllamaModelInfo,
+  PolishResult,
+  StoryExtractionResult,
+  VoiceCommandIntent
+} from '../types';
 import { ensureBuiltinLlmServer } from './builtinLlmService';
 
 export const DEFAULT_OLLAMA_PROMPT = [
@@ -575,4 +581,297 @@ export async function generateCreativeNamesWithAi(params: {
       return true;
     })
     .slice(0, 8);
+}
+
+export async function parseVoiceCommandWithAi(params: {
+  provider?: AiProvider;
+  builtinModelPath?: string;
+  threads?: number;
+  baseUrl: string;
+  model: string;
+  utterance: string;
+}): Promise<VoiceCommandIntent | null> {
+  const clean = params.utterance.trim();
+  if (!clean) return null;
+  if (params.provider === 'builtin' ? !params.builtinModelPath : !params.model) {
+    return null;
+  }
+
+  const system = [
+    '你是“灵笔”桌面写作软件的语音指令解析器。请把用户的自然口语指令映射为系统支持的唯一 JSON 操作（严格禁止润色/改写正文）。',
+    '只允许输出以下 JSON 格式之一（不要任何解释）：',
+    '- 朗读控制：{"type":"start_tts","mode":"full|from_paragraph|from_last_paragraph|last_chars","value":数字,"label":"简短中文说明"}',
+    '  说明：从头读用 mode="full"；从第N段开始读用 mode="from_paragraph",value=N；读最后一段用 mode="from_last_paragraph",value=1；从倒数第N段开始读用 mode="from_last_paragraph",value=N；读最后N字用 mode="last_chars",value=N。',
+    '- 停止朗读：{"type":"stop_tts","label":"停止朗读"}',
+    '- 录音控制：{"type":"start_recording","label":"开始录音"} / {"type":"resume_recording","label":"继续录音"} / {"type":"pause_recording","label":"暂停录音"} / {"type":"stop_recording","label":"停止录音"}',
+    '- 关闭语音控制：{"type":"disable_voice_control","label":"关闭魔法小灵语音控制"}',
+    '- 撤销上一段：{"type":"undo_last_segment","label":"撤销上一段"}',
+    '- 合并上一段重校：{"type":"merge_last_two","label":"合并上一段并重校"}',
+    '- 换行分段：{"type":"insert_newline","label":"插入换行"}',
+    '- 一键排版：{"type":"one_click_format","label":"一键正文排版"}',
+    '- 新建下一章：{"type":"new_chapter","label":"新建下一章"}',
+    '- 专注模式：{"type":"enter_zen","label":"进入专注模式"} 或 {"type":"exit_zen","label":"退出专注模式"}',
+    '- 立即保存：{"type":"save_now","label":"立即保存章节"}',
+    '- 记伏笔便签：{"type":"add_foreshadow","content":"便签内容","label":"记入伏笔便签"}',
+    '- 切换主题：{"type":"set_theme","theme":"lingbi-light|lingbi-dark|cloud|sage|rose|obsidian|forest|amber","label":"切换主题"} (lingbi-light灵笔浅/lingbi-dark灵笔幻夜/cloud白/sage护眼绿/rose粉/obsidian深色/forest暗绿/amber暖棕)',
+    '- 白噪音：{"type":"set_ambient","kind":"off|rain|wind|stream","label":"切换白噪音"}',
+    '- 码字冲刺：{"type":"start_sprint","minutes":25,"label":"开启码字冲刺"}',
+    '- 存快照：{"type":"create_snapshot","note":"快照备注","label":"保存章节快照"}',
+    '- 章节状态：{"type":"set_chapter_status","status":"draft|revising|final","label":"更新章节状态"}',
+    '- 全书检索：{"type":"search_book","query":"关键词","label":"全书剧情检索"}',
+    '- 加本章地名：{"type":"add_chapter_place","place":"地名","label":"添加本章地名"}',
+    '- 整理本章角色与剧情：{"type":"extract_story","label":"整理本章角色与剧情"}',
+    '- 开关深度思考：{"type":"toggle_thinking","enabled":true或false,"label":"切换深度思考"}',
+    '- 开关停录整段校对：{"type":"toggle_batch_polish","enabled":true或false,"label":"切换校对模式"}',
+    '- 暂停/继续朗读：{"type":"pause_tts","label":"暂停朗读"} / {"type":"resume_tts","label":"继续朗读"}；语速：{"type":"tts_rate","action":"faster|slower|normal","label":"调节朗读语速"}',
+    '- 章节翻页与跳转：{"type":"prev_chapter","label":"切到上一章"} / {"type":"next_chapter","label":"切到下一章"} / {"type":"jump_chapter","query":"关键词","chapterNo":数字,"label":"跳转章节"}',
+    '- 章节改名：{"type":"rename_chapter","title":"新标题","label":"章节改名"}',
+    '- 切换视图：{"type":"switch_view","view":"polished|raw|story|minutes","label":"切换视图"}；打开工具：{"type":"open_tool","tool":"foreshadow|checkup|snapshots|calendar","label":"打开工具"}',
+    '- 上一章结尾：{"type":"toggle_prev_tail","label":"查看上一章结尾"}；侧栏：{"type":"toggle_sidebar","collapsed":true或false,"label":"切换侧栏"}',
+    '- 字体字号：{"type":"editor_font","font":"serif|sans","label":"切换字体"} / {"type":"editor_size","action":"larger|smaller|normal","label":"调节字号"}',
+    '- 字数播报：{"type":"report_words","label":"播报字数统计"}；立即备份：{"type":"backup_now","label":"立即备份全书"}',
+    '- 切换场景：{"type":"switch_scenario","scenario":"novel|meeting|general|interview|study|todo","label":"切换场景"}',
+    '- 若无法匹配任何系统操作：{"type":"none"}'
+  ].join('\n');
+
+  try {
+    const { content } = await callOllamaChat({
+      provider: params.provider,
+      builtinModelPath: params.builtinModelPath,
+      threads: params.threads,
+      enableThinking: false,
+      baseUrl: params.baseUrl,
+      model: params.model,
+      system,
+      user: `用户语音指令：${clean}`,
+      temperature: 0.05,
+      numPredict: 160,
+      timeoutMs: 18_000
+    });
+
+    const match = content.match(/\{[\s\S]*\}/);
+    if (!match) return null;
+    const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+    const t = String(parsed.type || '').trim();
+    if (!t || t === 'none') return null;
+
+    const label = String(parsed.label || '执行指令').trim();
+    switch (t) {
+      case 'start_recording':
+      case 'resume_recording':
+      case 'pause_recording':
+      case 'stop_recording':
+      case 'disable_voice_control':
+      case 'undo_last_segment':
+      case 'merge_last_two':
+      case 'insert_newline':
+      case 'one_click_format':
+      case 'new_chapter':
+      case 'enter_zen':
+      case 'exit_zen':
+      case 'save_now':
+      case 'stop_tts':
+      case 'pause_tts':
+      case 'resume_tts':
+      case 'prev_chapter':
+      case 'next_chapter':
+      case 'toggle_prev_tail':
+      case 'report_words':
+      case 'backup_now':
+      case 'extract_story':
+        return { type: t, label };
+      case 'tts_rate': {
+        const a = String(parsed.action || 'normal');
+        if (a === 'faster' || a === 'slower' || a === 'normal') {
+          return { type: 'tts_rate', action: a, label };
+        }
+        return null;
+      }
+      case 'jump_chapter': {
+        const q = String(parsed.query || '').trim();
+        const no = Number(parsed.chapterNo);
+        return q || (Number.isFinite(no) && no > 0)
+          ? {
+              type: 'jump_chapter',
+              query: q,
+              chapterNo: Number.isFinite(no) && no > 0 ? Math.round(no) : undefined,
+              label
+            }
+          : null;
+      }
+      case 'rename_chapter': {
+        const title = String(parsed.title || '').trim();
+        return title ? { type: 'rename_chapter', title, label } : null;
+      }
+      case 'switch_view': {
+        const v = String(parsed.view || '');
+        if (v === 'polished' || v === 'raw' || v === 'story' || v === 'minutes') {
+          return { type: 'switch_view', view: v, label };
+        }
+        return null;
+      }
+      case 'open_tool': {
+        const tool = String(parsed.tool || '');
+        if (tool === 'foreshadow' || tool === 'checkup' || tool === 'snapshots' || tool === 'calendar') {
+          return { type: 'open_tool', tool, label };
+        }
+        return null;
+      }
+      case 'toggle_sidebar':
+        return { type: 'toggle_sidebar', collapsed: Boolean(parsed.collapsed), label };
+      case 'editor_font': {
+        const f = String(parsed.font || '');
+        if (f === 'serif' || f === 'sans') return { type: 'editor_font', font: f, label };
+        return null;
+      }
+      case 'editor_size': {
+        const a = String(parsed.action || '');
+        if (a === 'larger' || a === 'smaller' || a === 'normal') {
+          return { type: 'editor_size', action: a, label };
+        }
+        return null;
+      }
+      case 'switch_scenario': {
+        const sc = String(parsed.scenario || '');
+        if (
+          sc === 'novel' ||
+          sc === 'meeting' ||
+          sc === 'general' ||
+          sc === 'interview' ||
+          sc === 'study' ||
+          sc === 'todo'
+        ) {
+          return { type: 'switch_scenario', scenario: sc, label };
+        }
+        return null;
+      }
+      case 'start_tts': {
+        const modeRaw = String(parsed.mode || 'full');
+        const mode =
+          modeRaw === 'from_paragraph' ||
+          modeRaw === 'from_last_paragraph' ||
+          modeRaw === 'last_chars'
+            ? modeRaw
+            : 'full';
+        const val = Number(parsed.value);
+        return {
+          type: 'start_tts',
+          mode,
+          value: Number.isFinite(val) && val > 0 ? Math.round(val) : undefined,
+          label
+        };
+      }
+      case 'add_foreshadow': {
+        const c = String(parsed.content || '').trim();
+        return c ? { type: 'add_foreshadow', content: c, label } : null;
+      }
+      case 'set_theme': {
+        const th = String(parsed.theme || '');
+        if (
+          th === 'lingbi-light' ||
+          th === 'lingbi-dark' ||
+          th === 'cloud' ||
+          th === 'sage' ||
+          th === 'rose' ||
+          th === 'obsidian' ||
+          th === 'forest' ||
+          th === 'amber'
+        ) {
+          return { type: 'set_theme', theme: th, label };
+        }
+        return null;
+      }
+      case 'set_ambient': {
+        const k = String(parsed.kind || '');
+        if (k === 'off' || k === 'rain' || k === 'wind' || k === 'stream') {
+          return { type: 'set_ambient', kind: k, label };
+        }
+        return null;
+      }
+      case 'start_sprint': {
+        const mins = Math.max(5, Math.min(120, Number(parsed.minutes) || 25));
+        return { type: 'start_sprint', minutes: mins, label };
+      }
+      case 'create_snapshot': {
+        const note = String(parsed.note || '语音快照').trim() || '语音快照';
+        return { type: 'create_snapshot', note, label };
+      }
+      case 'set_chapter_status': {
+        const st = String(parsed.status || '');
+        if (st === 'draft' || st === 'revising' || st === 'final') {
+          return { type: 'set_chapter_status', status: st, label };
+        }
+        return null;
+      }
+      case 'search_book': {
+        const q = String(parsed.query || '').trim();
+        return q ? { type: 'search_book', query: q, label } : null;
+      }
+      case 'add_chapter_place': {
+        const p = String(parsed.place || '').trim();
+        return p ? { type: 'add_chapter_place', place: p, label } : null;
+      }
+      case 'toggle_thinking':
+        return { type: 'toggle_thinking', enabled: Boolean(parsed.enabled), label };
+      case 'toggle_batch_polish':
+        return { type: 'toggle_batch_polish', enabled: Boolean(parsed.enabled), label };
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function generateWakeWordAliasesWithAi(params: {
+  provider?: AiProvider;
+  builtinModelPath?: string;
+  threads?: number;
+  baseUrl: string;
+  model: string;
+  wakeWord: string;
+}): Promise<string[]> {
+  const word = params.wakeWord.trim();
+  if (word.length < 4) return [];
+  if (params.provider === 'builtin' ? !params.builtinModelPath : !params.model) {
+    return [];
+  }
+
+  try {
+    const { content } = await callOllamaChat({
+      provider: params.provider,
+      builtinModelPath: params.builtinModelPath,
+      threads: params.threads,
+      enableThinking: false,
+      baseUrl: params.baseUrl,
+      model: params.model,
+      system:
+        '你是中文语音识别（ASR）同音纠错专家。给定一个唤醒词，请列出 6 个语音识别最容易误识别成的同音/近音词。每行只输出一个词，长度与原词相同，不要编号、不要解释。',
+      user: `唤醒词：${word}`,
+      temperature: 0.3,
+      numPredict: 120,
+      timeoutMs: 18_000
+    });
+
+    const seen = new Set<string>([word]);
+    return content
+      .split(/[\r\n,，、;；]+/)
+      .map((line) =>
+        line
+          .replace(/^[\d]+[\.、\)\s]+/, '')
+          .replace(/^[-*•\s]+/, '')
+          .replace(/^[《「"']+|[》」"']+$/g, '')
+          .trim()
+      )
+      .filter((alias) => {
+        if (!alias || alias.length < 3 || alias.length > word.length + 1 || seen.has(alias)) {
+          return false;
+        }
+        seen.add(alias);
+        return true;
+      })
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
 }

@@ -1,5 +1,5 @@
 appId: com.voicescribe.local
-productName: VoiceScribe Local
+productName: 灵笔
 directories:
   output: release
 files:
@@ -24,9 +24,9 @@ win:
       arch:
         - x64
 nsis:
-  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+  artifactName: "LingBi-Setup-${version}-${arch}.${ext}"
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: VoiceScribe Local
+  shortcutName: 灵笔

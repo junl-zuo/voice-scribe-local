@@ -14,6 +14,7 @@ import {
   FolderOpen,
   GitMerge,
   Globe,
+  HelpCircle,
   History,
   Lightbulb,
   Loader2,
@@ -79,7 +80,6 @@ interface FullDocumentPanelProps {
   onFullTextChange: (text: string) => void;
   cursorPosition: number | null;
   onCursorPositionChange: (pos: number | null) => void;
-  editorTextareaRef: React.RefObject<HTMLTextAreaElement>;
   onStoryBibleChange: (next: StoryBible) => void;
   onChapterScopeChange: (patch: {
     chapterCharacterIds?: string[];
@@ -105,7 +105,6 @@ interface FullDocumentPanelProps {
   isSpeaking: boolean;
   pendingCount: number;
   canRecord: boolean;
-  recordDisabledReason?: string;
   onStartRecording: () => void;
   onTogglePause: () => void;
   onStopRecording: () => void;
@@ -118,7 +117,8 @@ interface FullDocumentPanelProps {
   onNewSession: () => void;
   onSelectSession: (id: string) => void;
   onDeleteSession: (id: string) => void;
-  onExport: (format: 'txt' | 'md') => void;
+  onExport: (format: 'txt' | 'md' | 'doc') => void;
+  onExportRawTranscript: () => void;
   onManualSave: () => void;
   todayWords: number;
   dailyGoal: number;
@@ -129,9 +129,21 @@ interface FullDocumentPanelProps {
   onDeleteSnapshot: (id: string) => void;
   onOpenBookSearch: () => void;
   onOpenCalendar: () => void;
+  onOpenHelp: () => void;
   prevChapterTail?: { id: string; title: string; tail: string } | null;
   onSplitChapterAtCursor: (pos: number) => void;
   onMergeIntoPreviousChapter: () => void;
+  batchPolishOnStop?: boolean;
+  onToggleBatchPolish?: () => void;
+  voiceControlActive?: boolean;
+  wakeWord?: string;
+  onToggleVoiceControl?: () => void;
+  rightRail?: React.ReactNode;
+  middleRatio?: number;
+  draggingMiddle?: boolean;
+  onStartDragMiddle?: () => void;
+  onResetMiddleRatio?: () => void;
+  workspaceRef?: React.RefObject<HTMLDivElement>;
 }
 
 function formatClock(ts: number): string {
@@ -154,7 +166,6 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
   onFullTextChange,
   cursorPosition,
   onCursorPositionChange,
-  editorTextareaRef,
   onStoryBibleChange,
   onChapterScopeChange,
   onMeetingMinutesChange,
@@ -176,7 +187,6 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
   isSpeaking,
   pendingCount,
   canRecord,
-  recordDisabledReason,
   onStartRecording,
   onTogglePause,
   onStopRecording,
@@ -187,6 +197,7 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
   onSelectSession,
   onDeleteSession,
   onExport,
+  onExportRawTranscript,
   onManualSave,
   todayWords,
   dailyGoal,
@@ -197,13 +208,28 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
   onDeleteSnapshot,
   onOpenBookSearch,
   onOpenCalendar,
+  onOpenHelp,
   prevChapterTail,
   onSplitChapterAtCursor,
-  onMergeIntoPreviousChapter
+  onMergeIntoPreviousChapter,
+  batchPolishOnStop = false,
+  onToggleBatchPolish,
+  voiceControlActive = false,
+  wakeWord = '魔法小灵',
+  onToggleVoiceControl,
+  rightRail,
+  middleRatio = 0.7,
+  draggingMiddle = false,
+  onStartDragMiddle,
+  onResetMiddleRatio,
+  workspaceRef
 }) => {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<'none' | 'raw' | 'platform'>('none');
   const [showHistory, setShowHistory] = useState(false);
-  const [openMenu, setOpenMenu] = useState<'none' | 'typo' | 'tts' | 'ambient' | 'more'>('none');
+  const [openMenu, setOpenMenu] = useState<'none' | 'copy' | 'typo' | 'tts' | 'ambient' | 'more'>('none');
+  const [charStats, setCharStats] = useState<
+    Record<string, { chapterCount: number; lastChapterTitle: string }>
+  >({});
   const [showPrevTail, setShowPrevTail] = useState(false);
   const [ambientKind, setAmbientKind] = useState<AmbientSoundKind>('off');
   const [ambientVolume, setAmbientVolume] = useState(0.3);
@@ -216,14 +242,33 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
   const [checkupOpen, setCheckupOpen] = useState(false);
   const [editingGoal, setEditingGoal] = useState(false);
   const [goalDraft, setGoalDraft] = useState(String(dailyGoal));
+  const savedPrefs = (() => {
+    try {
+      return JSON.parse(window.localStorage.getItem('voicescribe_editor_prefs_v1') || '{}') as {
+        editorFont?: 'serif' | 'sans';
+        editorSize?: 'sm' | 'md' | 'lg';
+        editorLineHeight?: 'tight' | 'normal' | 'loose';
+        paraGap?: 'none' | 'half' | 'wide';
+        fmtIndent?: boolean;
+        fmtBlankLine?: boolean;
+        fmtFixQuotes?: boolean;
+        ttsRate?: number;
+      };
+    } catch {
+      return {};
+    }
+  })();
+
   const [historyScope, setHistoryScope] = useState<'book' | 'all'>('book');
-  const [editorFont, setEditorFont] = useState<'serif' | 'sans'>('serif');
-  const [editorSize, setEditorSize] = useState<'sm' | 'md' | 'lg'>('md');
-  const [editorLineHeight, setEditorLineHeight] = useState<'tight' | 'normal' | 'loose'>('normal');
-  const [paraGap, setParaGap] = useState<'none' | 'half' | 'wide'>('half');
-  const [fmtIndent, setFmtIndent] = useState(true);
-  const [fmtBlankLine, setFmtBlankLine] = useState(false);
-  const [fmtFixQuotes, setFmtFixQuotes] = useState(true);
+  const [editorFont, setEditorFont] = useState<'serif' | 'sans'>(savedPrefs.editorFont || 'sans');
+  const [editorSize, setEditorSize] = useState<'sm' | 'md' | 'lg'>(savedPrefs.editorSize || 'md');
+  const [editorLineHeight, setEditorLineHeight] = useState<'tight' | 'normal' | 'loose'>(
+    savedPrefs.editorLineHeight || 'normal'
+  );
+  const [paraGap, setParaGap] = useState<'none' | 'half' | 'wide'>(savedPrefs.paraGap || 'half');
+  const [fmtIndent, setFmtIndent] = useState(savedPrefs.fmtIndent ?? true);
+  const [fmtBlankLine, setFmtBlankLine] = useState(savedPrefs.fmtBlankLine ?? false);
+  const [fmtFixQuotes, setFmtFixQuotes] = useState(savedPrefs.fmtFixQuotes ?? true);
   const [undoFormatSnapshot, setUndoFormatSnapshot] = useState<string | null>(null);
   const [selectionRange, setSelectionRange] = useState<{ start: number; end: number } | null>(null);
   const [plotSearch, setPlotSearch] = useState('');
@@ -283,7 +328,27 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
     currentChunk: 0,
     totalChunks: 0
   });
-  const [ttsRate, setTtsRate] = useState(1.1);
+  const [ttsRate, setTtsRate] = useState(savedPrefs.ttsRate || 1.1);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'voicescribe_editor_prefs_v1',
+        JSON.stringify({
+          editorFont,
+          editorSize,
+          editorLineHeight,
+          paraGap,
+          fmtIndent,
+          fmtBlankLine,
+          fmtFixQuotes,
+          ttsRate
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, [editorFont, editorSize, editorLineHeight, paraGap, fmtIndent, fmtBlankLine, fmtFixQuotes, ttsRate]);
   const [ttsVoices, setTtsVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [ttsVoiceName, setTtsVoiceName] = useState('');
   const ttsPlayerRef = useRef<LongTextTtsPlayer | null>(null);
@@ -350,6 +415,150 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
   useEffect(() => {
     ambientPlayerRef.current?.setMutedForVoice(isRecording && !isPaused);
   }, [isRecording, isPaused]);
+
+  useEffect(() => {
+    const onVoiceTts = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          action: 'start' | 'stop' | 'pause' | 'resume' | 'rate' | 'speak_text';
+          mode?: 'full' | 'from_paragraph' | 'from_last_paragraph' | 'last_chars';
+          value?: number;
+          rateAction?: 'faster' | 'slower' | 'normal';
+          text?: string;
+        }>
+      ).detail;
+      if (!detail || detail.action === 'stop') {
+        ttsPlayerRef.current?.stop();
+        return;
+      }
+      if (detail.action === 'pause') {
+        ttsPlayerRef.current?.pause();
+        return;
+      }
+      if (detail.action === 'resume') {
+        ttsPlayerRef.current?.resume();
+        return;
+      }
+      if (detail.action === 'rate') {
+        setTtsRate((prev) => {
+          const next =
+            detail.rateAction === 'faster'
+              ? Math.min(2.0, Number((prev + 0.2).toFixed(1)))
+              : detail.rateAction === 'slower'
+                ? Math.max(0.7, Number((prev - 0.2).toFixed(1)))
+                : 1.1;
+          ttsPlayerRef.current?.setRate(next);
+          return next;
+        });
+        return;
+      }
+      if (detail.action === 'speak_text' && detail.text) {
+        const player = ttsPlayerRef.current;
+        if (player) {
+          player.setRate(ttsRate);
+          player.setVoiceName(ttsVoiceName);
+          player.start(detail.text);
+        }
+        return;
+      }
+      const raw = session.fullText.trim();
+      if (!raw) return;
+      const player = ttsPlayerRef.current;
+      if (!player) return;
+
+      let textToRead = raw;
+      const paras = raw
+        .replace(/\r\n/g, '\n')
+        .split(/\n+/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+
+      if (detail.mode === 'from_paragraph') {
+        const idx = Math.max(0, Math.min(paras.length - 1, (detail.value || 1) - 1));
+        textToRead = paras.slice(idx).join('\n');
+      } else if (detail.mode === 'from_last_paragraph') {
+        const count = Math.max(1, detail.value || 1);
+        const startIdx = Math.max(0, paras.length - count);
+        textToRead = paras.slice(startIdx).join('\n');
+      } else if (detail.mode === 'last_chars') {
+        const n = Math.max(20, detail.value || 300);
+        textToRead = raw.slice(-n);
+      }
+
+      if (!textToRead.trim()) return;
+      player.setRate(ttsRate);
+      player.setVoiceName(ttsVoiceName);
+      player.start(textToRead);
+    };
+
+    const onVoiceAmbient = (e: Event) => {
+      const kind = (e as CustomEvent<AmbientSoundKind>).detail;
+      if (!kind) return;
+      setAmbientKind(kind);
+      ambientPlayerRef.current?.setVolume(ambientVolume);
+      ambientPlayerRef.current?.play(kind);
+    };
+
+    const onVoiceSprint = (e: Event) => {
+      const minutes = (e as CustomEvent<number>).detail;
+      if (Number.isFinite(minutes) && minutes > 0) {
+        startSprint(minutes);
+      }
+    };
+
+    const onVoiceUi = (e: Event) => {
+      const detail = (
+        e as CustomEvent<
+          | { action: 'open_tool'; tool: 'foreshadow' | 'checkup' | 'snapshots' }
+          | { action: 'toggle_prev_tail' }
+          | { action: 'editor_font'; font: 'serif' | 'sans' }
+          | { action: 'editor_size'; sizeAction: 'larger' | 'smaller' | 'normal' }
+        >
+      ).detail;
+      if (!detail) return;
+      if (detail.action === 'open_tool') {
+        if (detail.tool === 'foreshadow') setForeshadowOpen(true);
+        else if (detail.tool === 'checkup') setCheckupOpen(true);
+        else if (detail.tool === 'snapshots') setSnapshotsOpen(true);
+      } else if (detail.action === 'toggle_prev_tail') {
+        setShowPrevTail((v) => !v);
+      } else if (detail.action === 'editor_font') {
+        setEditorFont(detail.font);
+      } else if (detail.action === 'editor_size') {
+        setEditorSize((prev) => {
+          if (detail.sizeAction === 'normal') return 'md';
+          if (detail.sizeAction === 'larger') return prev === 'sm' ? 'md' : 'lg';
+          return prev === 'lg' ? 'md' : 'sm';
+        });
+      }
+    };
+
+    window.addEventListener('lingbi:tts', onVoiceTts);
+    window.addEventListener('lingbi:ambient', onVoiceAmbient);
+    window.addEventListener('lingbi:sprint', onVoiceSprint);
+    window.addEventListener('lingbi:ui', onVoiceUi);
+    return () => {
+      window.removeEventListener('lingbi:tts', onVoiceTts);
+      window.removeEventListener('lingbi:ambient', onVoiceAmbient);
+      window.removeEventListener('lingbi:sprint', onVoiceSprint);
+      window.removeEventListener('lingbi:ui', onVoiceUi);
+    };
+  }, [ambientVolume, session.fullText, ttsRate, ttsVoiceName]);
+
+  useEffect(() => {
+    if (viewMode !== 'story' || scenarioId !== 'novel' || storyBible.characters.length === 0) {
+      return;
+    }
+    const names = storyBible.characters.map((c) => c.name.trim()).filter(Boolean);
+    if (names.length === 0) return;
+    let cancelled = false;
+    void window.voiceAPI.getBookCharacterStats({ bookId: activeBookId, names }).then((res) => {
+      if (!cancelled) setCharStats(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBookId, scenarioId, storyBible.characters, viewMode]);
 
   useEffect(() => {
     // Stop TTS when switching chapters
@@ -456,8 +665,8 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
     setOpenMenu('none');
   };
 
-  const handleCopy = async () => {
-    const textToCopy =
+  const handleCopy = async (mode: 'raw' | 'platform' = 'raw') => {
+    let textToCopy =
       viewMode === 'story'
         ? [
             `# ${session.title} - 设定与剧情`,
@@ -478,10 +687,19 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
           ].join('\n')
         : displayText;
 
-    if (!textToCopy) return;
+    if (!textToCopy.trim()) return;
+    if (mode === 'platform' && viewMode !== 'story') {
+      textToCopy = textToCopy
+        .replace(/\r\n/g, '\n')
+        .split('\n')
+        .map((line) => line.replace(/^[\s\u3000]+/, '').trimEnd())
+        .filter((line) => line.length > 0)
+        .join('\n\n');
+    }
     await navigator.clipboard.writeText(textToCopy);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    setCopied(mode);
+    setOpenMenu('none');
+    setTimeout(() => setCopied('none'), 1600);
   };
 
   const handleClickAiTitles = async () => {
@@ -733,10 +951,26 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
             )}
           </button>
 
-          <button className="btn btn-xs btn-ghost" onClick={handleCopy} title="复制全文">
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-            <span>{copied ? '已复制' : '复制'}</span>
-          </button>
+          <div className="popover-anchor">
+            <button
+              className={`btn btn-xs btn-ghost ${openMenu === 'copy' ? 'is-open' : ''}`}
+              onClick={() => setOpenMenu((m) => (m === 'copy' ? 'none' : 'copy'))}
+              title="原样复制或平台发文纯净复制"
+            >
+              {copied !== 'none' ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copied === 'platform' ? '已纯净复制' : copied === 'raw' ? '已复制' : '复制'}</span>
+            </button>
+            {openMenu === 'copy' && (
+              <div className="popover-menu popover-menu-list" style={{ minWidth: 215 }}>
+                <button onClick={() => void handleCopy('raw')}>
+                  <Copy size={13} /> 原样复制全文
+                </button>
+                <button onClick={() => void handleCopy('platform')}>
+                  <AlignLeft size={13} /> 平台发文纯净复制（去缩进）
+                </button>
+              </div>
+            )}
+          </div>
 
           {/* Read Aloud (TTS) Popover */}
           <div className="popover-anchor">
@@ -1090,6 +1324,15 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
                 <div className="popover-divider" />
                 <button
                   onClick={() => {
+                    onOpenHelp();
+                    setOpenMenu('none');
+                  }}
+                >
+                  <HelpCircle size={13} /> 灵笔使用说明书与语音口令
+                </button>
+                <div className="popover-divider" />
+                <button
+                  onClick={() => {
                     onManualSave();
                     setOpenMenu('none');
                   }}
@@ -1113,6 +1356,25 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
                   disabled={!session.fullText && !session.meetingMinutes}
                 >
                   <Download size={13} /> 导出为 Markdown
+                </button>
+                <button
+                  onClick={() => {
+                    onExport('doc');
+                    setOpenMenu('none');
+                  }}
+                  disabled={!session.fullText && !session.meetingMinutes}
+                >
+                  <Download size={13} /> 导出为 Word (.doc)
+                </button>
+                <button
+                  onClick={() => {
+                    onExportRawTranscript();
+                    setOpenMenu('none');
+                  }}
+                  disabled={!session.segments.some((s) => s.rawText.trim())}
+                  title="一键导出未经 AI 校对的原始语音转写记录"
+                >
+                  <Download size={13} /> 导出语音纯原文 (.txt)
                 </button>
                 <div className="popover-divider" />
                 <button
@@ -1157,6 +1419,21 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
             )}
           </div>
 
+          {onToggleVoiceControl && (
+            <button
+              className={`voice-ctrl-toggle ${voiceControlActive ? 'active' : ''}`}
+              onClick={onToggleVoiceControl}
+              title={
+                voiceControlActive
+                  ? `${wakeWord}语音控制待命中（可随时喊“${wakeWord}，开始录音 / 朗读 / 关闭语音控制”）。点击手动关闭`
+                  : `开启「${wakeWord}」全局语音控制（开启后常驻待命，可在设置中自定义唤醒词）`
+              }
+            >
+              <span className={`vc-dot ${voiceControlActive ? 'on' : ''}`} />
+              <span>{voiceControlActive ? `${wakeWord}待命` : '语音控制'}</span>
+            </button>
+          )}
+
           <button
             className={`btn btn-xs ${zenMode ? 'btn-primary' : 'btn-ghost'}`}
             onClick={onToggleZenMode}
@@ -1165,8 +1442,37 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
             {zenMode ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             <span>{zenMode ? '退出专注' : '专注'}</span>
           </button>
+
+          {!zenMode && onToggleBatchPolish && (
+            <>
+              <span className="topbar-vsep" />
+              <button
+                className={`batch-mode-pill ${batchPolishOnStop ? 'active' : ''}`}
+                onClick={onToggleBatchPolish}
+                title={
+                  batchPolishOnStop
+                    ? '当前：停录后再整段统一校对。点击切回实时防断句'
+                    : '当前：实时防断句校对。点击切至停录整段校对'
+                }
+              >
+                {batchPolishOnStop ? '停录整段校对' : '实时防断句'}
+              </button>
+              <span className="pill-count">{session.segments.length} 段</span>
+              {pendingCount > 0 && (
+                <span className="pill-busy">
+                  <Loader2 size={11} className="spin" /> {pendingCount}
+                </span>
+              )}
+            </>
+          )}
         </div>
       </div>
+
+      <div className="studio-body-split" ref={workspaceRef}>
+        <div
+          className="studio-main-col"
+          style={zenMode || !rightRail ? undefined : { flex: `0 0 ${middleRatio * 100}%` }}
+        >
 
       {showHistory && (
         <div className="history-drawer">
@@ -1272,7 +1578,213 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
       )}
 
       {/* Main Right Body */}
-      {viewMode === 'story' && ui.showStoryTab ? (
+      {viewMode === 'story' && ui.showStoryTab && scenarioId !== 'novel' ? (
+        <div className="story-board">
+          {/* Dedicated Scenario-Adapted Knowledge Panel (Study / Interview / Custom) */}
+          <div className="story-page-head">
+            <div>
+              <h2 className="story-page-title">{ui.storyBannerTitle}</h2>
+              <p className="story-page-sub">
+                {session.title} · {ui.storyBannerDesc}
+              </p>
+            </div>
+            <div className="story-banner-actions">
+              <button
+                className="btn btn-xs btn-primary"
+                disabled={!ollamaReady || extractingStory || !session.fullText.trim()}
+                onClick={onExtractStoryNow}
+              >
+                {extractingStory ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                <span>{extractingStory ? '整理中...' : `AI 提炼${ui.plotSectionTitle}`}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Card 1: Domain Terms & Acronyms Hotwords */}
+          <div className="story-card">
+            <div className="story-card-head">
+              <span className="story-section-title">
+                <Mic size={14} /> {ui.glossarySectionTitle}
+              </span>
+            </div>
+            <textarea
+              className="prompt-textarea"
+              rows={3}
+              value={storyBible.glossary}
+              onChange={(e) => onStoryBibleChange({ ...storyBible, glossary: e.target.value })}
+              placeholder={ui.glossaryPlaceholder}
+            />
+          </div>
+
+          {/* Card 2: Entities / Concepts / Speakers Anti-Typo Table */}
+          <div className="story-card">
+            <div className="story-card-head">
+              <span className="story-section-title">
+                <UserPlus size={14} /> {ui.charSectionTitle}（{storyBible.characters.length} 项）
+              </span>
+              <div className="inline-row">
+                <div className="search-input-wrap">
+                  <Search size={12} className="muted" />
+                  <input
+                    type="text"
+                    className="char-search-input"
+                    value={charSearch}
+                    onChange={(e) => setCharSearch(e.target.value)}
+                    placeholder="搜索关键词 / 说明..."
+                  />
+                </div>
+                <button
+                  className="btn btn-xs btn-secondary"
+                  onClick={() => setShowAddCharForm((v) => !v)}
+                >
+                  <Plus size={12} /> {showAddCharForm ? '收起' : '新增条目'}
+                </button>
+              </div>
+            </div>
+
+            {showAddCharForm && (
+              <div className="char-create-box">
+                <div className="char-edit-grid">
+                  <input
+                    type="text"
+                    autoFocus
+                    placeholder={ui.charNamePlaceholder}
+                    value={newCharName}
+                    onChange={(e) => setNewCharName(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAddCharacter()}
+                  />
+                  <input
+                    type="text"
+                    placeholder="常见同音误写（逗号分隔，防识别出错）"
+                    value={newCharAliases}
+                    onChange={(e) => setNewCharAliases(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    style={{ gridColumn: '1 / -1' }}
+                    placeholder={ui.charNotesPlaceholder}
+                    value={newCharNotes}
+                    onChange={(e) => setNewCharNotes(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAddCharacter()}
+                  />
+                </div>
+                <div className="char-create-actions">
+                  <button className="btn btn-xs btn-ghost" onClick={() => setShowAddCharForm(false)}>
+                    取消
+                  </button>
+                  <button
+                    className="btn btn-xs btn-primary"
+                    disabled={!newCharName.trim()}
+                    onClick={handleAddCharacter}
+                  >
+                    <Check size={12} /> 确认添加
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {storyBible.characters.length === 0 ? (
+              <div className="story-empty">
+                暂无条目，点击右上角「+ 新增条目」录入关键术语、学者或嘉宾姓名，语音转写时自动防错。
+              </div>
+            ) : (
+              <div className="world-entry-list">
+                {storyBible.characters
+                  .filter((ch) => {
+                    const q = charSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      ch.name.toLowerCase().includes(q) ||
+                      (ch.aliases || '').toLowerCase().includes(q) ||
+                      (ch.notes || '').toLowerCase().includes(q)
+                    );
+                  })
+                  .map((ch) => (
+                    <div key={ch.id} className="world-entry-row">
+                      <div className="world-entry-main" style={{ cursor: 'default' }}>
+                        <strong>{ch.name}</strong>
+                        {ch.aliases && (
+                          <span className="muted" style={{ fontSize: 11 }}>
+                            （误写：{ch.aliases}）
+                          </span>
+                        )}
+                        {ch.notes && <span className="world-entry-desc">{ch.notes}</span>}
+                      </div>
+                      <button
+                        className="icon-btn-sm danger"
+                        onClick={() => handleDeleteCharacter(ch.id)}
+                        title="删除条目"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+
+          {/* Card 3: Course Outline / Interview Framework */}
+          <div className="story-card">
+            <div className="story-card-head">
+              <span className="story-section-title">
+                <BookOpen size={14} /> {ui.outlineSectionTitle}
+              </span>
+            </div>
+            <textarea
+              className="prompt-textarea"
+              rows={6}
+              value={storyBible.outline}
+              onChange={(e) => onStoryBibleChange({ ...storyBible, outline: e.target.value })}
+              placeholder={ui.outlinePlaceholder}
+            />
+          </div>
+
+          {/* Card 4: Extracted Key Points / Takeaways */}
+          <div className="story-card">
+            <div className="story-card-head">
+              <span className="story-section-title">
+                {ui.plotSectionTitle}（{storyBible.plotEvents.length} 条）
+              </span>
+              <div className="search-input-wrap">
+                <Search size={12} className="muted" />
+                <input
+                  type="text"
+                  className="char-search-input"
+                  value={plotSearch}
+                  onChange={(e) => setPlotSearch(e.target.value)}
+                  placeholder="搜索要点..."
+                />
+              </div>
+            </div>
+            {storyBible.plotEvents.length === 0 ? (
+              <div className="story-empty">
+                写完本节内容后，点击顶部「AI 提炼{ui.plotSectionTitle}」即可自动汇总核心要点。
+              </div>
+            ) : (
+              <div className="plot-list">
+                {storyBible.plotEvents
+                  .filter((ev) => {
+                    const q = plotSearch.trim().toLowerCase();
+                    return !q || ev.summary.toLowerCase().includes(q);
+                  })
+                  .map((ev, idx) => (
+                    <div key={ev.id} className="plot-item">
+                      <span className="plot-num">{idx + 1}</span>
+                      <span className="plot-text">{ev.summary}</span>
+                      <button
+                        className="icon-btn-sm danger"
+                        onClick={() => handleDeletePlotEvent(ev.id)}
+                        title="删除"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : viewMode === 'story' && ui.showStoryTab ? (
         <div className="story-board">
           {/* Clean Header Row */}
           <div className="story-page-head">
@@ -1553,6 +2065,9 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
                               </div>
                               <div className="char-summary-sub">
                                 {ch.notes ? `${ch.notes} · ` : ''}
+                                {charStats[ch.name.trim()]?.chapterCount
+                                  ? `全书出场 ${charStats[ch.name.trim()].chapterCount} 章（最近：${charStats[ch.name.trim()].lastChapterTitle}）· `
+                                  : ''}
                                 {logs.length > 0 ? `${logs.length} 条事迹履历` : '点击展开编辑或查看履历'}
                               </div>
                             </div>
@@ -2078,7 +2593,7 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
                     <button
                       className={`zen-mic-fab ${!canRecord ? 'needs-setup' : ''}`}
                       onClick={onStartRecording}
-                      title={canRecord ? '开始语音边录边写 (Alt+R)' : recordDisabledReason}
+                      title="开始 / 停止语音边录边写 (Alt+R)"
                     >
                       <Mic size={18} />
                     </button>
@@ -2263,6 +2778,20 @@ export const FullDocumentPanel: React.FC<FullDocumentPanelProps> = ({
           </div>
         </div>
       )}
+        </div>
+
+        {!zenMode && rightRail && (
+          <>
+            <div
+              className={`resize-handle ${draggingMiddle ? 'active' : ''}`}
+              onMouseDown={onStartDragMiddle}
+              onDoubleClick={onResetMiddleRatio}
+              title="拖动调整正文与右侧语音面板比例（双击恢复 70/30）"
+            />
+            <div className="studio-voice-col">{rightRail}</div>
+          </>
+        )}
+      </div>
 
       <ForeshadowModal
         open={foreshadowOpen}

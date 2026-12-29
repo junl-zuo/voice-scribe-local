@@ -251,6 +251,21 @@ export interface AppSettings {
   batchPolishOnStop?: boolean;
   /** Optional directory for daily automatic backups (e.g. OneDrive / sync folder) */
   autoBackupDir?: string;
+  /** Enable XiaoBi / XiaoLing wake-word voice control commands */
+  voiceCommandsEnabled?: boolean;
+  /** Custom wake word (>= 4 chars) for voice control, defaults to "魔法小灵" */
+  wakeWord?: string;
+  /** AI auto-generated ASR homophone aliases for the custom wake word */
+  wakeWordAliases?: string[];
+  /** User-customizable global keyboard shortcuts */
+  shortcuts?: {
+    toggleRecord?: string;
+    togglePause?: string;
+    forceCut?: string;
+    bookSearch?: string;
+    toggleZen?: string;
+    saveNow?: string;
+  };
 }
 
 export interface WhisperEngineStatus {
@@ -300,3 +315,64 @@ export interface StoryExtractionResult {
   }>;
   plotSummary: string;
 }
+
+export type VoiceCommandIntent =
+  | { type: 'start_recording'; label: string }
+  | { type: 'resume_recording'; label: string }
+  | { type: 'pause_recording'; label: string }
+  | { type: 'stop_recording'; label: string }
+  | { type: 'disable_voice_control'; label: string }
+  | { type: 'undo_last_segment'; label: string }
+  | { type: 'merge_last_two'; label: string }
+  | { type: 'insert_newline'; label: string }
+  | { type: 'one_click_format'; label: string }
+  | { type: 'new_chapter'; label: string }
+  | { type: 'enter_zen'; label: string }
+  | { type: 'exit_zen'; label: string }
+  | { type: 'save_now'; label: string }
+  | { type: 'add_foreshadow'; label: string; content: string }
+  | {
+      type: 'start_tts';
+      label: string;
+      mode: 'full' | 'from_paragraph' | 'from_last_paragraph' | 'last_chars';
+      value?: number;
+    }
+  | { type: 'stop_tts'; label: string }
+  | {
+      type: 'set_theme';
+      label: string;
+      theme:
+        | 'lingbi-light'
+        | 'lingbi-dark'
+        | 'cloud'
+        | 'sage'
+        | 'rose'
+        | 'obsidian'
+        | 'forest'
+        | 'amber';
+    }
+  | { type: 'set_ambient'; label: string; kind: 'off' | 'rain' | 'wind' | 'stream' }
+  | { type: 'start_sprint'; label: string; minutes: number }
+  | { type: 'create_snapshot'; label: string; note: string }
+  | { type: 'set_chapter_status'; label: string; status: ChapterStatus }
+  | { type: 'search_book'; label: string; query: string }
+  | { type: 'add_chapter_place'; label: string; place: string }
+  | { type: 'extract_story'; label: string }
+  | { type: 'toggle_thinking'; label: string; enabled: boolean }
+  | { type: 'toggle_batch_polish'; label: string; enabled: boolean }
+  | { type: 'pause_tts'; label: string }
+  | { type: 'resume_tts'; label: string }
+  | { type: 'tts_rate'; label: string; action: 'faster' | 'slower' | 'normal' }
+  | { type: 'prev_chapter'; label: string }
+  | { type: 'next_chapter'; label: string }
+  | { type: 'jump_chapter'; label: string; query: string; chapterNo?: number }
+  | { type: 'rename_chapter'; label: string; title: string }
+  | { type: 'switch_view'; label: string; view: 'polished' | 'raw' | 'story' | 'minutes' }
+  | { type: 'open_tool'; label: string; tool: 'foreshadow' | 'checkup' | 'snapshots' | 'calendar' }
+  | { type: 'toggle_prev_tail'; label: string }
+  | { type: 'toggle_sidebar'; label: string; collapsed: boolean }
+  | { type: 'editor_font'; label: string; font: 'serif' | 'sans' }
+  | { type: 'editor_size'; label: string; action: 'larger' | 'smaller' | 'normal' }
+  | { type: 'report_words'; label: string }
+  | { type: 'backup_now'; label: string }
+  | { type: 'switch_scenario'; label: string; scenario: ScenarioId };
