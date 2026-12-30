@@ -217,7 +217,24 @@ const voiceAPI = {
     ipcRenderer.invoke('app:pickCustomDataDir'),
   resetCustomDataDir: (): Promise<string> => ipcRenderer.invoke('app:resetCustomDataDir'),
   openPath: (targetPath: string): Promise<string> => ipcRenderer.invoke('app:openPath', targetPath),
-  revealSessionFile: (id: string): Promise<string> => ipcRenderer.invoke('sessions:revealFile', id)
+  revealSessionFile: (id: string): Promise<string> => ipcRenderer.invoke('sessions:revealFile', id),
+
+  getLanSyncStatus: (): Promise<{
+    running: boolean;
+    port: number;
+    pin: string;
+    deviceName: string;
+    urls: Array<{ url: string; label: string }>;
+    logs: Array<{ time: number; message: string }>;
+  }> => ipcRenderer.invoke('lingsync:status'),
+  startLanSync: (port?: number) => ipcRenderer.invoke('lingsync:start', port),
+  stopLanSync: () => ipcRenderer.invoke('lingsync:stop'),
+  regenerateLanSyncPin: () => ipcRenderer.invoke('lingsync:regeneratePin'),
+  onLanSyncDataChanged: (cb: () => void): (() => void) => {
+    const handler = () => cb();
+    ipcRenderer.on('lingsync:dataChanged', handler);
+    return () => ipcRenderer.removeListener('lingsync:dataChanged', handler);
+  }
 };
 
 contextBridge.exposeInMainWorld('voiceAPI', voiceAPI);

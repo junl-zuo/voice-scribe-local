@@ -132,6 +132,8 @@ export interface TranscriptSegment {
   error?: string;
   transcribeMs?: number;
   polishMs?: number;
+  /** Local audio file path saved on PC when synced from LingDu (never sent back to phone) */
+  audioFilePath?: string;
 }
 
 export interface ChapterSnapshot {

@@ -618,6 +618,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     let unsubProgress: (() => void) | null = null;
     let unsubLlmProgress: (() => void) | null = null;
+    let unsubLanSync: (() => void) | null = null;
 
     async function init() {
       const loaded = await window.voiceAPI.loadSettings();
@@ -742,6 +743,33 @@ export const App: React.FC = () => {
           showToast('内置 GGUF 大模型下载完成');
         }
       });
+
+      unsubLanSync = window.voiceAPI.onLanSyncDataChanged(() => {
+        void (async () => {
+          const [latestBooks, latestSessions] = await Promise.all([
+            window.voiceAPI.listBooks(),
+            window.voiceAPI.listSessions()
+          ]);
+          setBooks(latestBooks);
+          booksRef.current = latestBooks;
+          setSessions(latestSessions);
+
+          const currentId = sessionRef.current?.id;
+          if (currentId) {
+            const reloaded = await window.voiceAPI.loadSession(currentId);
+            if (reloaded && reloaded.updatedAt >= (sessionRef.current?.updatedAt || 0)) {
+              if (saveTimerRef.current) {
+                window.clearTimeout(saveTimerRef.current);
+                saveTimerRef.current = null;
+              }
+              setSession(reloaded);
+              sessionRef.current = reloaded;
+              setLastSavedAt(reloaded.updatedAt);
+            }
+          }
+          showToast('已同步来自灵读的最新数据');
+        })();
+      });
     }
 
     void init();
@@ -749,6 +777,7 @@ export const App: React.FC = () => {
     return () => {
       if (unsubProgress) unsubProgress();
       if (unsubLlmProgress) unsubLlmProgress();
+      if (unsubLanSync) unsubLanSync();
       void recorderRef.current?.stop();
     };
   }, [refreshBuiltinLlmModels, refreshOllama, refreshWhisperModels, showToast]);
@@ -1798,6 +1827,101 @@ export const App: React.FC = () => {
     const seg = sessionRef.current.segments.find((s) => s.id === segmentId);
     if (!seg || !seg.rawText) return;
     enqueuePolish(segmentId, seg.rawText, false);
+  };
+
+  const handleWhisperTranscribeSegment = async (segmentId: string, filePath: string) => {
+    const currSettings = settingsRef.current;
+    if (!currSettings) return;
+    if (!currSettings.whisperModelPath) {
+      showToast('请先在设置中下载或选择本地 Whisper 模型');
+      return;
+    }
+    updateSession((prev) => ({
+      ...prev,
+      segments: prev.segments.map((s) =>
+        s.id === segmentId ? { ...s, status: 'transcribing', error: undefined } : s
+      )
+    }));
+    try {
+      const initialPrompt = buildWhisperHotwordPrompt(
+        getActiveBook()?.storyBible,
+        sessionRef.current.chapterCharacterIds,
+        sessionRef.current.chapterPlaces,
+        sessionRef.current.chapterWorldEntryIds
+      );
+
+      // Decode webm/m4a/ogg/wav via Web Audio API into 16kHz WAV chunks so whisper-cli.exe always succeeds
+      let decodedChunks: Array<{ wavBytes: Uint8Array; durationMs: number }> | null = null;
+      try {
+        const rawBytes = await window.voiceAPI.readFileBytes(filePath);
+        decodedChunks = await decodeAndChunkAudioBytes(rawBytes, {
+          minChunkSec: 25,
+          targetChunkSec: 35,
+          maxChunkSec: 45
+        });
+      } catch {
+        decodedChunks = null;
+      }
+
+      let text = '';
+      let elapsedMs = 0;
+      if (decodedChunks && decodedChunks.length > 0) {
+        const parts: string[] = [];
+        for (const chunk of decodedChunks) {
+          const res = await window.voiceAPI.transcribeChunk({
+            wavBytes: chunk.wavBytes,
+            modelPath: currSettings.whisperModelPath,
+            language: currSettings.language,
+            threads: currSettings.whisperThreads,
+            initialPrompt
+          });
+          elapsedMs += res.elapsedMs || 0;
+          if (res.text && res.text.trim()) {
+            parts.push(res.text.trim());
+          }
+        }
+        text = parts.join('\n').trim();
+      } else {
+        const res = await window.voiceAPI.transcribeAudioFile({
+          filePath,
+          modelPath: currSettings.whisperModelPath,
+          language: currSettings.language,
+          threads: currSettings.whisperThreads,
+          initialPrompt
+        });
+        text = (res.text || '').trim();
+        elapsedMs = res.elapsedMs || 0;
+      }
+
+      updateSession((prev) => ({
+        ...prev,
+        updatedAt: Date.now(),
+        segments: prev.segments.map((s) =>
+          s.id === segmentId
+            ? {
+                ...s,
+                rawText: text || s.rawText,
+                transcribeMs: elapsedMs,
+                status: 'raw-only'
+              }
+            : s
+        )
+      }));
+      if (text && isAiConfigured(currSettings)) {
+        enqueuePolish(segmentId, text, false);
+      } else {
+        showToast('Whisper 精转完成');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      updateSession((prev) => ({
+        ...prev,
+        segments: prev.segments.map((s) =>
+          s.id === segmentId ? { ...s, status: 'error', error: msg } : s
+        )
+      }));
+      showToast(`Whisper 精转失败：${msg}`);
+    }
   };
 
   const handleMergeWithPrevious = async (segmentId: string) => {
@@ -3566,6 +3690,7 @@ export const App: React.FC = () => {
                   onImportAudioFiles={() => void handleImportAudioFiles()}
                   onOpenImportTextModal={() => setImportTextOpen(true)}
                   onRetryPolish={handleRetryPolish}
+                  onWhisperTranscribeSegment={(id, fp) => void handleWhisperTranscribeSegment(id, fp)}
                   onMergeWithPrevious={(id) => void handleMergeWithPrevious(id)}
                   onDeleteSegment={handleDeleteSegment}
                 />

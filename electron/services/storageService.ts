@@ -208,7 +208,7 @@ export function listBooks(): BookProject[] {
 
 export function saveBook(book: BookProject): BookProject[] {
   const books = listBooks();
-  const updated: BookProject = { ...book, updatedAt: Date.now() };
+  const updated: BookProject = normalizeBook({ ...book, updatedAt: Date.now() });
   const idx = books.findIndex((b) => b.id === updated.id);
   if (idx >= 0) {
     books[idx] = updated;

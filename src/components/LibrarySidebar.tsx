@@ -29,10 +29,12 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wifi,
   X
 } from 'lucide-react';
 import type { BookProject, ChapterStatus, ScenarioId, SessionSummary } from '../../electron/types';
 import { getScenarioUIConfig } from '../presets';
+import { LingDuSyncModal } from './LingDuSyncModal';
 import lingbiIcon from '../assets/lingbi-icon.png';
 import { THEME_OPTIONS, type AppTheme } from '../themes';
 
@@ -131,6 +133,7 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
   onOpenSettings,
   onOpenHelp
 }) => {
+  const [lingDuSyncOpen, setLingDuSyncOpen] = useState(false);
   const [bookInputMode, setBookInputMode] = useState<'none' | 'create' | 'rename'>('none');
   const [bookNameDraft, setBookNameDraft] = useState('');
 
@@ -295,6 +298,13 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
                   title="导入整书备份包 (.vsbook.json)"
                 >
                   <Upload size={12} />
+                </button>
+                <button
+                  className="nav-icon-btn-xs"
+                  onClick={() => setLingDuSyncOpen(true)}
+                  title="灵读直连双向互传（局域网 / Tailscale，零云端）"
+                >
+                  <Wifi size={12} />
                 </button>
                 <button
                   className="nav-icon-btn-xs"
@@ -751,6 +761,7 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
           </div>
         </div>
       </div>
+      <LingDuSyncModal open={lingDuSyncOpen} onClose={() => setLingDuSyncOpen(false)} />
     </aside>
   );
 };

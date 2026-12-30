@@ -42,6 +42,7 @@ interface SegmentFeedProps {
   onImportAudioFiles: () => void;
   onOpenImportTextModal: () => void;
   onRetryPolish: (segmentId: string) => void;
+  onWhisperTranscribeSegment?: (segmentId: string, filePath: string) => void;
   onMergeWithPrevious: (segmentId: string) => void;
   onDeleteSegment: (segmentId: string) => void;
 }
@@ -83,12 +84,52 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
   onImportAudioFiles,
   onOpenImportTextModal,
   onRetryPolish,
+  onWhisperTranscribeSegment,
   onMergeWithPrevious,
   onDeleteSegment
 }) => {
   const [draftText, setDraftText] = useState('');
+  const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const handlePlaySegmentAudio = async (segId: string, filePath: string) => {
+    if (playingAudioId === segId) {
+      audioElRef.current?.pause();
+      setPlayingAudioId(null);
+      return;
+    }
+    try {
+      audioElRef.current?.pause();
+      const bytes = await window.voiceAPI.readFileBytes(filePath);
+      const mime = filePath.endsWith('.m4a')
+        ? 'audio/mp4'
+        : filePath.endsWith('.ogg')
+        ? 'audio/ogg'
+        : filePath.endsWith('.wav')
+        ? 'audio/wav'
+        : 'audio/webm';
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => {
+        setPlayingAudioId(null);
+        URL.revokeObjectURL(url);
+      };
+      audioElRef.current = audio;
+      setPlayingAudioId(segId);
+      await audio.play();
+    } catch {
+      setPlayingAudioId(null);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      audioElRef.current?.pause();
+    };
+  }, []);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -120,6 +161,13 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
 
   const bars = 14;
   const activeBars = Math.round(audioLevel * bars);
+  const rawOnlySegments = segments.filter((s) => s.status === 'raw-only' && s.rawText.trim());
+
+  const handlePolishAllRaw = () => {
+    rawOnlySegments.forEach((seg, idx) => {
+      window.setTimeout(() => onRetryPolish(seg.id), idx * 120);
+    });
+  };
 
   return (
     <main className={`panel panel-middle ${hideHeader ? 'no-header' : ''}`}>
@@ -148,6 +196,21 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
               </span>
             )}
           </div>
+        </div>
+      )}
+
+      {rawOnlySegments.length > 0 && ollamaEnabled && (
+        <div className="raw-polish-banner">
+          <span className="muted">检测到 {rawOnlySegments.length} 段未校对原文</span>
+          <button
+            className="batch-mode-pill active"
+            onClick={handlePolishAllRaw}
+            title="将本章所有「原文」段落一键发送给本地 AI 校对生成正文"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+          >
+            <Sparkles size={11} />
+            <span>一键 AI 校对原文</span>
+          </button>
         </div>
       )}
 
@@ -218,6 +281,28 @@ export const SegmentFeed: React.FC<SegmentFeedProps> = ({
                         <GitMerge size={12} />
                       </button>
                     )}
+
+                  {seg.audioFilePath && seg.status !== 'transcribing' && (
+                    <>
+                      <button
+                        className="icon-btn-sm"
+                        onClick={() => void handlePlaySegmentAudio(seg.id, seg.audioFilePath!)}
+                        title={playingAudioId === seg.id ? '停止试听录音' : '试听灵读回传原声录音'}
+                      >
+                        {playingAudioId === seg.id ? <Square size={11} /> : <Play size={11} />}
+                      </button>
+                      {onWhisperTranscribeSegment && (
+                        <button
+                          className="seg-badge ai"
+                          onClick={() => onWhisperTranscribeSegment(seg.id, seg.audioFilePath!)}
+                          title="用灵笔本地 Whisper 引擎高精度重转此录音并送 AI 校对"
+                          style={{ cursor: 'pointer', border: 'none' }}
+                        >
+                          <Mic size={10} /> Whisper 精转
+                        </button>
+                      )}
+                    </>
+                  )}
 
                   {seg.rawText &&
                     ollamaEnabled &&

@@ -52,6 +52,13 @@ import {
   transcribeAudioFile,
   transcribeWavBuffer
 } from './services/whisperService';
+import {
+  getLanSyncStatus,
+  regenerateLanSyncPin,
+  setLanSyncDataChangedHandler,
+  startLanSyncServer,
+  stopLanSyncServer
+} from './services/lanSyncService';
 import type { AiProvider, AppSettings, BookProject, LanguageCode, SessionDocument } from './types';
 
 let mainWindow: BrowserWindow | null = null;
@@ -434,6 +441,15 @@ function registerIpcHandlers() {
     void shell.openPath(sessionsDir);
     return sessionsDir;
   });
+
+  // LingDu <-> LingBi LAN / Tailscale direct two-way sync
+  setLanSyncDataChangedHandler(() => {
+    mainWindow?.webContents.send('lingsync:dataChanged');
+  });
+  ipcMain.handle('lingsync:status', () => getLanSyncStatus());
+  ipcMain.handle('lingsync:start', (_e, port?: number) => startLanSyncServer(port));
+  ipcMain.handle('lingsync:stop', () => stopLanSyncServer());
+  ipcMain.handle('lingsync:regeneratePin', () => regenerateLanSyncPin());
 }
 
 app.whenReady().then(() => {
@@ -454,10 +470,12 @@ app.on('before-quit', () => {
     // ignore backup failure on quit
   }
   stopBuiltinLlmServer();
+  stopLanSyncServer();
 });
 
 app.on('window-all-closed', () => {
   stopBuiltinLlmServer();
+  stopLanSyncServer();
   if (process.platform !== 'darwin') {
     app.quit();
   }
